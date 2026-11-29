@@ -1,6 +1,12 @@
 import { NextResponse } from "next/server";
 import { getCeoSession } from "@/lib/auth";
-import { addAgentLog, deleteTask, getTaskWithLogs, updateTask } from "@/lib/db";
+import {
+  addAgentLog,
+  deleteTask,
+  getProjectDetail,
+  getTaskWithLogs,
+  updateTask,
+} from "@/lib/db";
 import {
   isGeminiConfigured,
   reviseTaskWithFeedback,
@@ -10,6 +16,27 @@ import {
 
 interface RouteContext {
   params: Promise<{ id: string }>;
+}
+
+export async function GET(_request: Request, context: RouteContext) {
+  const session = await getCeoSession();
+  if (!session) {
+    return NextResponse.json(
+      { error: "대표자 로그인이 필요합니다." },
+      { status: 401 }
+    );
+  }
+
+  const { id } = await context.params;
+  const detail = getProjectDetail(id);
+  if (!detail) {
+    return NextResponse.json(
+      { error: "해당 프로젝트를 찾을 수 없습니다." },
+      { status: 404 }
+    );
+  }
+
+  return NextResponse.json(detail);
 }
 
 export async function PATCH(request: Request, context: RouteContext) {

@@ -5,6 +5,7 @@ import {
   listTasksWithLogs,
   TASK_CATEGORIES,
   type LeaderModelId,
+  type ProjectType,
   type TaskCategory,
   type TaskMode,
   type WorkerModelId,
@@ -12,13 +13,14 @@ import {
 import {
   ALLOWED_LEADER_MODELS,
   ALLOWED_MODES,
+  ALLOWED_PROJECT_TYPES,
   ALLOWED_WORKER_MODELS,
   isGeminiConfigured,
   runTaskOrchestration,
   type UploadedAttachment,
 } from "@/lib/ai-orchestrator";
 
-const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024; // 5MB cap for cost & memory safety
+const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024;
 const MAX_TEXT_FILE_CHARS = 18000;
 
 const ALLOWED_BINARY_MIMES = new Set([
@@ -80,6 +82,7 @@ export async function POST(request: Request) {
   }
 
   let rawDirective = "";
+  let rawProjectType = "";
   let rawCategory = "";
   let rawMode = "";
   let rawLeaderModel = "";
@@ -94,6 +97,7 @@ export async function POST(request: Request) {
     if (contentType.includes("multipart/form-data")) {
       const formData = await request.formData();
       rawDirective = String(formData.get("directive") ?? "");
+      rawProjectType = String(formData.get("projectType") ?? "");
       rawCategory = String(formData.get("category") ?? "");
       rawMode = String(formData.get("mode") ?? "");
       rawLeaderModel = String(formData.get("leaderModel") ?? "");
@@ -142,6 +146,7 @@ export async function POST(request: Request) {
     } else {
       const payload = (await request.json()) as {
         directive?: unknown;
+        projectType?: unknown;
         category?: unknown;
         mode?: unknown;
         leaderModel?: unknown;
@@ -151,6 +156,8 @@ export async function POST(request: Request) {
       };
       rawDirective =
         typeof payload.directive === "string" ? payload.directive : "";
+      rawProjectType =
+        typeof payload.projectType === "string" ? payload.projectType : "";
       rawCategory =
         typeof payload.category === "string" ? payload.category : "";
       rawMode = typeof payload.mode === "string" ? payload.mode : "";
@@ -184,11 +191,19 @@ export async function POST(request: Request) {
     );
   }
 
+  const projectType: ProjectType = ALLOWED_PROJECT_TYPES.includes(
+    rawProjectType as ProjectType
+  )
+    ? (rawProjectType as ProjectType)
+    : "general";
+
+  const defaultCategory: TaskCategory =
+    projectType === "general" ? "일반 질문 · 리서치" : "앱 · 서비스 개발";
   const category: TaskCategory = TASK_CATEGORIES.includes(
     rawCategory as TaskCategory
   )
     ? (rawCategory as TaskCategory)
-    : "앱 · 서비스 개발";
+    : defaultCategory;
 
   const mode: TaskMode = ALLOWED_MODES.includes(rawMode as TaskMode)
     ? (rawMode as TaskMode)
@@ -224,6 +239,7 @@ export async function POST(request: Request) {
 
   const created = createTask({
     directive,
+    projectType,
     category,
     mode,
     leaderModel,

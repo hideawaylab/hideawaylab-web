@@ -2,43 +2,35 @@
 
 import { useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
-  Award,
+  ArrowRight,
   BellRing,
   Bot,
-  Calculator,
-  Check,
   CheckCircle2,
   Clock,
-  Copy,
-  Download,
-  FileText,
   FolderKanban,
   Globe,
   Layers,
   Loader2,
   LogOut,
-  MessageSquarePlus,
-  MessagesSquare,
+  MessageCircle,
   Paperclip,
-  Printer,
-  RefreshCw,
+  Rocket,
   Search,
   Send,
   ShieldCheck,
   Sparkles,
-  Trash2,
-  UserCheck,
   X,
   Zap,
 } from "lucide-react";
 import { BrandMark } from "@/components/Navbar";
 import { logoutAction } from "@/app/workspace/actions";
-import { MarkdownRenderer } from "./MarkdownRenderer";
+import { ProjectDetailWorkspace } from "./ProjectDetailWorkspace";
 import type {
-  AgentRoleName,
   LeaderModelId,
+  ProjectType,
   TaskCategory,
   TaskMode,
   TaskStatus,
@@ -49,6 +41,7 @@ import type {
 const CATEGORIES: readonly TaskCategory[] = [
   "앱 · 서비스 개발",
   "신규 수익화 · 사업",
+  "일반 질문 · 리서치",
   "마케팅 · 콘텐츠",
   "재무 · 운영",
   "기타",
@@ -59,26 +52,27 @@ const MAX_CLIENT_FILE_BYTES = 5 * 1024 * 1024;
 const previewTasks: WorkspaceTaskRecord[] = [
   {
     id: "DEMO-001",
-    title: "1인 사업자용 영수증 정리 웹앱 MVP 기획 및 비용 검증",
+    title: "1인 사업자용 영수증 정리 웹앱 0원 파일럿 기획",
+    projectType: "app",
     category: "앱 · 서비스 개발",
     directive:
-      "1인 사업자용 영수증 정리 앱 기획서 작성하고 초기·월 운영 비용과 손익분기점까지 정확히 분석해 줘",
+      "1인 사업자용 영수증 정리 앱을 비용 0원 파일럿으로 기획하고 바로 테스트 앱까지 만들어 줘",
     mode: "fast",
     model: "gemini-4-hydrogen / gemini-3.5-flash-lite",
     leaderModel: "gemini-4-hydrogen",
     workerModel: "gemini-3.5-flash-lite",
     maxReviewRounds: 2,
     reviewRounds: 2,
-    reviewScore: 91,
+    reviewScore: 92,
     reviewVerdict: "PASS",
     referenceUrls: [],
     attachmentName: null,
     attachmentMime: null,
     status: "승인 대기",
     finalReport:
-      "## 핵심 결론 (리뷰어 91점 통과)\n1인 사업자가 영수증 사진을 올리면 Gemini 멀티모달로 항목·부가세를 자동 분류하고 엑셀로 내보내는 초경량 웹앱을 **2주 MVP**로 출시합니다.\n\n## 핵심 재무 요약\n| 구분 | 예상 금액 | 비고 |\n| :--- | :--- | :--- |\n| 초기 구축비 | **0 ~ 12,650원** | 오라클 무료 서버 + 서브도메인 활용 시 0원 |\n| 월 운영비 (200명 이하) | **0원** | Gemini Free Tier 내 운영 |\n| 손익분기점 (BEP) | **유료 12명** | 월 4,900원 구독 기준 |\n\n## 당장 실행할 다음 액션 3가지\n1. 사진 업로드 → 자동 분류 → CSV 다운로드 3개 핵심 기능만 구현\n2. 세무 신고 시즌 키워드 중심 랜딩 페이지 공개\n3. 1인 사업자 15명 무료 베타 테스트 후 결제 전환율 검증",
+      "## 0원 파일럿 핵심 결론 (리뷰어 92점 통과)\n기보유 오라클 무료 서버와 `hideawaylab.kr/apps` 호스팅을 활용해 **추가 지출 0원**으로 영수증 정리 파일럿 웹앱을 즉시 출시합니다.\n\n## 당장 실행할 다음 액션 3가지\n1. 상단 **앱 생성 · 라이브 프리뷰** 탭에서 v1 파일럿 웹앱 생성\n2. 공개 URL 배포 후 1인 사업자 10명에게 무료 테스트 공유\n3. 실제 재사용률 검증 후 유료 전환 시점 결정",
     financeSummary:
-      "### 1. 초기 및 월 운영 비용 추정\n| 항목 | 초기 비용 | 월 운영비 (초기) | 유료 확장 시 (1,000명) |\n| :--- | :--- | :--- | :--- |\n| 오라클 서버 (ARM) | 0원 | 0원 | 0원 (Always Free) |\n| Gemini API | 0원 | 0원 (무료 티어) | 약 25,000원 |\n| 결제 수수료 (PG 3.3%) | 0원 | 매출 비례 | 매출의 3.3% |\n\n### 2. 수익 시나리오 (월 4,900원 구독 가정)\n- **보수적 (유료 30명)**: 월 순이익 약 11만 원\n- **기본 (유료 120명)**: 월 순이익 약 51만 원\n- **낙관적 (유료 400명)**: 월 순이익 약 178만 원",
+      "### 1단계: 0원 파일럿 개발·출시 비용\n| 항목 | 예상 비용 | 비고 |\n| :--- | :--- | :--- |\n| 서버 (오라클 ARM Always Free) | **0원** | 기보유 |\n| 도메인 (`hideawaylab.kr/apps/...`) | **0원** | 기보유 |\n| AI API (Gemini Free Tier) | **0원** | 무료 한도 내 |\n| **파일럿 총 추가 지출** | **0원** | — |\n\n### 2단계: 추후 정식 확장 시 선택 비용\n- 유료 결제(PG) 도입 시: 매출의 약 3.3% 변동비\n- 무료 API 한도 초과 시: Flash-Lite 기준 월 1~3만 원 수준",
     meetingAgenda: null,
     ceoFeedback: null,
     errorMessage: null,
@@ -89,53 +83,25 @@ const previewTasks: WorkspaceTaskRecord[] = [
         id: 1,
         taskId: "DEMO-001",
         agentRole: "재무 분석가 AI",
-        stepTitle: "정밀 비용 및 손익 분석 (gemini-3.5-flash-lite)",
+        stepTitle: "0원 파일럿 기준 재무 분석",
         content:
-          "오라클 무료 서버와 Gemini Flash-Lite 기준 월 200명까지 **0원 운영** 가능하며, 유료 12명부터 손익분기점을 넘깁니다.",
+          "기보유 오라클 무료 서버와 `hideawaylab.kr`을 활용해 파일럿 추가 비용은 **0원**입니다.",
         createdAt: new Date().toISOString(),
       },
       {
         id: 2,
         taskId: "DEMO-001",
         agentRole: "품질 리뷰어 AI",
-        stepTitle: "검수 라운드 1 · 리젝 (76점) (gemini-4-hydrogen)",
+        stepTitle: "검수 통과 (92점)",
         content:
-          "**판정**: ❌ 리젝 (REJECT) · **76 / 100점**\n\n초기 MVP에 네이티브 모바일 앱까지 포함되어 있어 1인 개발 일정과 스토어 비용이 과다합니다. 모바일 웹(PWA) 우선 전략으로 재토론하세요.",
-        createdAt: new Date().toISOString(),
-      },
-      {
-        id: 3,
-        taskId: "DEMO-001",
-        agentRole: "AI 팀 토론",
-        stepTitle: "재토론 라운드 1 · 실무 4인 재토론 (gemini-3.5-flash-lite)",
-        content:
-          "개발 AI와 재무 분석가 AI가 협의하여 네이티브 앱 대신 **모바일 웹(PWA)**으로 전환하기로 합의했고, 초기 비용을 15만 원에서 0~1.2만 원으로 절감했습니다.",
-        createdAt: new Date().toISOString(),
-      },
-      {
-        id: 4,
-        taskId: "DEMO-001",
-        agentRole: "품질 리뷰어 AI",
-        stepTitle: "검수 라운드 2 · 통과 (91점) (gemini-4-hydrogen)",
-        content:
-          "**판정**: ✅ 통과 (PASS) · **91 / 100점**\n\n비용 절감과 2주 MVP 실행력이 모두 충족되었습니다. 대표님 최종 승인을 추천합니다.",
+          "**판정**: ✅ 통과 (PASS) · **92 / 100점**\n불필요한 유료 비용 없이 0원 파일럿 목표를 정확히 충족했습니다.",
         createdAt: new Date().toISOString(),
       },
     ],
+    messageCount: 0,
+    appVersionCount: 0,
   },
 ];
-
-const roleBadgeStyles: Record<AgentRoleName, string> = {
-  "총괄 PM AI": "border-emerald-400/30 bg-emerald-500/10 text-emerald-300",
-  "품질 리뷰어 AI": "border-rose-400/30 bg-rose-500/10 text-rose-300",
-  "재무 분석가 AI": "border-cyan-400/30 bg-cyan-500/10 text-cyan-300",
-  "기획 · 리서치 AI": "border-sky-400/30 bg-sky-500/10 text-sky-300",
-  "개발 AI": "border-amber-400/30 bg-amber-500/10 text-amber-300",
-  "마케팅 · 카피 AI": "border-violet-400/30 bg-violet-500/10 text-violet-300",
-  "AI 팀 토론": "border-orange-400/30 bg-orange-500/10 text-orange-200",
-  "실무 도구": "border-teal-400/30 bg-teal-500/10 text-teal-200",
-  대표자: "border-white/25 bg-white/10 text-white",
-};
 
 interface WorkspaceDashboardProps {
   mode: "authenticated" | "preview";
@@ -152,21 +118,20 @@ export function WorkspaceDashboard({
   hasGeminiApiKey = false,
   onExitPreview,
 }: WorkspaceDashboardProps) {
+  const router = useRouter();
   const isAuthenticated = mode === "authenticated";
 
   const [tasks, setTasks] = useState<WorkspaceTaskRecord[]>(
     isAuthenticated ? initialTasks : previewTasks
   );
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(
-    (isAuthenticated ? initialTasks : previewTasks)[0]?.id ?? null
-  );
-  const [activeTab, setActiveTab] = useState<"report" | "finance" | "logs">(
-    "report"
+  const [previewOpenTaskId, setPreviewOpenTaskId] = useState<string | null>(
+    null
   );
 
   // Command Bar inputs
+  const [projectType, setProjectType] = useState<ProjectType>("general");
+  const [category, setCategory] = useState<TaskCategory>("일반 질문 · 리서치");
   const [directive, setDirective] = useState("");
-  const [category, setCategory] = useState<TaskCategory>("앱 · 서비스 개발");
   const [collabMode, setCollabMode] = useState<TaskMode>("fast");
   const [leaderModel, setLeaderModel] =
     useState<LeaderModelId>("gemini-4-hydrogen");
@@ -179,48 +144,40 @@ export function WorkspaceDashboard({
   const [showToolsRow, setShowToolsRow] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Task list filter
+  // List filters
+  const [filterType, setFilterType] = useState<"전체" | ProjectType>("전체");
   const [filterCategory, setFilterCategory] = useState<"전체" | TaskCategory>(
     "전체"
   );
   const [searchQuery, setSearchQuery] = useState("");
 
-  // Async states
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const [revisionText, setRevisionText] = useState("");
-  const [meetingGuidance, setMeetingGuidance] = useState("");
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  // If preview mode opened a card, render the full-width detail view
+  if (!isAuthenticated && previewOpenTaskId) {
+    const target = tasks.find((t) => t.id === previewOpenTaskId);
+    if (target) {
+      return (
+        <ProjectDetailWorkspace
+          mode="preview"
+          initialTask={target}
+          initialMessages={[]}
+          initialApps={[]}
+          hasGeminiApiKey={false}
+          onBackToList={() => setPreviewOpenTaskId(null)}
+        />
+      );
+    }
+  }
 
-  const filteredTasks = tasks.filter((task) => {
-    const matchesCategory =
-      filterCategory === "전체" || task.category === filterCategory;
-    const q = searchQuery.trim().toLowerCase();
-    const matchesQuery =
-      !q ||
-      task.title.toLowerCase().includes(q) ||
-      task.directive.toLowerCase().includes(q) ||
-      task.id.toLowerCase().includes(q);
-    return matchesCategory && matchesQuery;
-  });
-
-  const selectedTask =
-    tasks.find((t) => t.id === selectedTaskId) ??
-    filteredTasks[0] ??
-    tasks[0] ??
-    null;
-
-  function upsertTask(updated: WorkspaceTaskRecord) {
-    setTasks((prev) => {
-      const exists = prev.some((t) => t.id === updated.id);
-      if (exists) {
-        return prev.map((t) => (t.id === updated.id ? updated : t));
-      }
-      return [updated, ...prev];
-    });
-    setSelectedTaskId(updated.id);
+  function handleSwitchProjectType(nextType: ProjectType) {
+    setProjectType(nextType);
+    if (nextType === "general" && category === "앱 · 서비스 개발") {
+      setCategory("일반 질문 · 리서치");
+    } else if (nextType === "app" && category === "일반 질문 · 리서치") {
+      setCategory("앱 · 서비스 개발");
+    }
   }
 
   function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
@@ -249,17 +206,13 @@ export function WorkspaceDashboard({
     if (!trimmed) return;
     setActionError(null);
 
-    const parsedUrls = referenceUrlsInput
-      .split(/[\n,\s]+/)
-      .map((u) => u.trim())
-      .filter((u) => u.startsWith("http://") || u.startsWith("https://"))
-      .slice(0, 2);
-
     if (!isAuthenticated) {
       const now = new Date().toISOString();
+      const id = `DEMO-00${tasks.length + 1}`;
       const demoTask: WorkspaceTaskRecord = {
-        id: `DEMO-00${tasks.length + 1}`,
+        id,
         title: trimmed.length > 36 ? `${trimmed.slice(0, 36)}…` : trimmed,
+        projectType,
         category,
         directive: trimmed,
         mode: collabMode,
@@ -268,37 +221,25 @@ export function WorkspaceDashboard({
         workerModel,
         maxReviewRounds,
         reviewRounds: 1,
-        reviewScore: 88,
+        reviewScore: 89,
         reviewVerdict: "PASS",
-        referenceUrls: parsedUrls,
+        referenceUrls: [],
         attachmentName: attachedFile?.name ?? null,
         attachmentMime: attachedFile?.type ?? null,
         status: "승인 대기",
         finalReport:
-          "## 미리보기 안내\n미리보기 모드에서는 실제 Gemini API와 실무 도구를 호출하지 않습니다.\n대표자 계정으로 로그인하시면 첨부 파일(이미지·PDF·CSV)과 참고 URL까지 6인 AI 팀이 직접 분석해 보고서를 작성합니다.",
-        financeSummary:
-          "로그인 후 실제 실행 시 재무 분석가 AI가 초기 구축비, 월 운영비, 손익분기점(BEP)을 표로 정밀 계산합니다.",
+          "## 미리보기 안내\n대표자 로그인 후 실행하면 6인 AI 팀이 실제 보고서를 생성하고 상세 작업실로 바로 이동합니다.",
+        financeSummary: "추가 비용: 0원 (미리보기)",
         meetingAgenda: null,
         ceoFeedback: null,
         errorMessage: null,
         createdAt: now,
         updatedAt: now,
-        logs: [
-          {
-            id: Date.now(),
-            taskId: `DEMO-00${tasks.length + 1}`,
-            agentRole: "총괄 PM AI",
-            stepTitle: "미리보기 접수 완료",
-            content: `"${trimmed}" 지시가 미리보기 보드에 추가되었습니다.`,
-            createdAt: now,
-          },
-        ],
+        logs: [],
       };
-      upsertTask(demoTask);
+      setTasks((prev) => [demoTask, ...prev]);
       setDirective("");
-      setReferenceUrlsInput("");
-      clearAttachedFile();
-      setActiveTab("report");
+      setPreviewOpenTaskId(id);
       return;
     }
 
@@ -306,6 +247,7 @@ export function WorkspaceDashboard({
     try {
       const formData = new FormData();
       formData.append("directive", trimmed);
+      formData.append("projectType", projectType);
       formData.append("category", category);
       formData.append("mode", collabMode);
       formData.append("leaderModel", leaderModel);
@@ -327,279 +269,18 @@ export function WorkspaceDashboard({
         error?: string;
       };
       if (!res.ok || !data.task) {
-        setActionError(data.error ?? "업무 생성 중 오류가 발생했습니다.");
+        setActionError(data.error ?? "프로젝트 생성 중 오류가 발생했습니다.");
         return;
       }
-      upsertTask(data.task);
-      setDirective("");
-      setReferenceUrlsInput("");
-      clearAttachedFile();
-      setActiveTab("report");
+
+      // Immediately jump straight into the new project's dedicated detail workspace!
+      router.push(`/workspace/${data.task.id}`);
+      router.refresh();
     } catch {
       setActionError("서버와 통신하지 못했습니다. 잠시 후 다시 시도해 주세요.");
     } finally {
       setIsSubmitting(false);
     }
-  }
-
-  async function handleApprove(taskId: string) {
-    setActionError(null);
-
-    if (!isAuthenticated) {
-      setTasks((prev) =>
-        prev.map((t) =>
-          t.id === taskId
-            ? {
-                ...t,
-                status: "완료",
-                meetingAgenda: null,
-                ceoFeedback: "대표자 승인 완료 (미리보기)",
-              }
-            : t
-        )
-      );
-      return;
-    }
-
-    setBusyTaskId(taskId);
-    try {
-      const res = await fetch(`/api/workspace/tasks/${taskId}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "approve" }),
-      });
-      const data = (await res.json()) as {
-        task?: WorkspaceTaskRecord;
-        error?: string;
-      };
-      if (!res.ok || !data.task) {
-        setActionError(data.error ?? "승인 처리에 실패했습니다.");
-        return;
-      }
-      upsertTask(data.task);
-    } catch {
-      setActionError("승인 요청 중 네트워크 오류가 발생했습니다.");
-    } finally {
-      setBusyTaskId(null);
-    }
-  }
-
-  async function handleGuidedDebate(e: React.FormEvent, taskId: string) {
-    e.preventDefault();
-    const trimmed = meetingGuidance.trim();
-    if (!trimmed || !isAuthenticated) return;
-    setActionError(null);
-    setBusyTaskId(taskId);
-
-    try {
-      const res = await fetch(`/api/workspace/tasks/${taskId}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "debate", feedback: trimmed }),
-      });
-      const data = (await res.json()) as {
-        task?: WorkspaceTaskRecord;
-        error?: string;
-      };
-      if (!res.ok || !data.task) {
-        setActionError(data.error ?? "추가 토론 실행에 실패했습니다.");
-        return;
-      }
-      upsertTask(data.task);
-      setMeetingGuidance("");
-      setActiveTab("logs");
-    } catch {
-      setActionError("추가 토론 요청 중 네트워크 오류가 발생했습니다.");
-    } finally {
-      setBusyTaskId(null);
-    }
-  }
-
-  async function handleRevise(e: React.FormEvent, taskId: string) {
-    e.preventDefault();
-    const trimmed = revisionText.trim();
-    if (!trimmed) return;
-    setActionError(null);
-
-    if (!isAuthenticated) {
-      setTasks((prev) =>
-        prev.map((t) =>
-          t.id === taskId
-            ? {
-                ...t,
-                ceoFeedback: trimmed,
-                logs: [
-                  ...t.logs,
-                  {
-                    id: Date.now(),
-                    taskId,
-                    agentRole: "대표자",
-                    stepTitle: "수정 지시 (미리보기)",
-                    content: trimmed,
-                    createdAt: new Date().toISOString(),
-                  },
-                ],
-              }
-            : t
-        )
-      );
-      setRevisionText("");
-      return;
-    }
-
-    setBusyTaskId(taskId);
-    try {
-      const res = await fetch(`/api/workspace/tasks/${taskId}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "revise", feedback: trimmed }),
-      });
-      const data = (await res.json()) as {
-        task?: WorkspaceTaskRecord;
-        error?: string;
-      };
-      if (!res.ok || !data.task) {
-        setActionError(data.error ?? "수정 지시 처리에 실패했습니다.");
-        return;
-      }
-      upsertTask(data.task);
-      setRevisionText("");
-      setActiveTab("report");
-    } catch {
-      setActionError("수정 지시 요청 중 네트워크 오류가 발생했습니다.");
-    } finally {
-      setBusyTaskId(null);
-    }
-  }
-
-  async function handleRetry(taskId: string) {
-    if (!isAuthenticated) return;
-    setActionError(null);
-    setBusyTaskId(taskId);
-    try {
-      const res = await fetch(`/api/workspace/tasks/${taskId}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "retry" }),
-      });
-      const data = (await res.json()) as {
-        task?: WorkspaceTaskRecord;
-        error?: string;
-      };
-      if (!res.ok || !data.task) {
-        setActionError(data.error ?? "재시도에 실패했습니다.");
-        return;
-      }
-      upsertTask(data.task);
-    } catch {
-      setActionError("재시도 요청 중 네트워크 오류가 발생했습니다.");
-    } finally {
-      setBusyTaskId(null);
-    }
-  }
-
-  async function handleDelete(taskId: string) {
-    if (!window.confirm("이 업무와 모든 AI 협업 기록을 삭제할까요?")) {
-      return;
-    }
-    setActionError(null);
-
-    if (!isAuthenticated) {
-      setTasks((prev) => prev.filter((t) => t.id !== taskId));
-      if (selectedTaskId === taskId) {
-        setSelectedTaskId(null);
-      }
-      return;
-    }
-
-    setBusyTaskId(taskId);
-    try {
-      const res = await fetch(`/api/workspace/tasks/${taskId}`, {
-        method: "DELETE",
-      });
-      if (!res.ok) {
-        setActionError("삭제 처리에 실패했습니다.");
-        return;
-      }
-      setTasks((prev) => {
-        const next = prev.filter((t) => t.id !== taskId);
-        if (selectedTaskId === taskId) {
-          setSelectedTaskId(next[0]?.id ?? null);
-        }
-        return next;
-      });
-    } catch {
-      setActionError("삭제 요청 중 네트워크 오류가 발생했습니다.");
-    } finally {
-      setBusyTaskId(null);
-    }
-  }
-
-  async function handleCopyReport(task: WorkspaceTaskRecord) {
-    const contentToCopy =
-      activeTab === "finance" && task.financeSummary
-        ? task.financeSummary
-        : task.finalReport;
-    if (!contentToCopy) return;
-    try {
-      await navigator.clipboard.writeText(contentToCopy);
-      setCopiedId(task.id);
-      setTimeout(() => setCopiedId(null), 2000);
-    } catch {
-      setActionError("클립보드 복사에 실패했습니다.");
-    }
-  }
-
-  function handleDownloadMarkdown(task: WorkspaceTaskRecord) {
-    const sections: string[] = [
-      `# ${task.title}`,
-      "",
-      `- **업무 ID**: ${task.id}`,
-      `- **카테고리**: ${task.category}`,
-      `- **상태**: ${task.status}`,
-      `- **품질 리뷰어 점수**: ${task.reviewScore !== null ? `${task.reviewScore} / 100점 (${task.reviewRounds}라운드)` : "미측정"}`,
-      `- **사용 모델**: 리더 \`${task.leaderModel}\` / 실무 \`${task.workerModel}\``,
-      `- **작성 일시**: ${task.createdAt}`,
-      "",
-      "## 대표자 원본 지시",
-      task.directive,
-    ];
-
-    if (task.referenceUrls.length > 0) {
-      sections.push(
-        "",
-        "## 참고 URL",
-        ...task.referenceUrls.map((u) => `- ${u}`)
-      );
-    }
-
-    if (task.attachmentName) {
-      sections.push("", `## 첨부 파일\n- ${task.attachmentName}`);
-    }
-
-    if (task.finalReport) {
-      sections.push("", "---", "", "# 총괄 PM 최종 보고서", "", task.finalReport);
-    }
-
-    if (task.financeSummary) {
-      sections.push("", "---", "", "# 재무 분석가 AI 비용 · 손익 보고", "", task.financeSummary);
-    }
-
-    if (task.meetingAgenda) {
-      sections.push("", "---", "", "# 품질 리뷰어 긴급 회의 안건서", "", task.meetingAgenda);
-    }
-
-    const blob = new Blob([sections.join("\n")], {
-      type: "text/markdown;charset=utf-8",
-    });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${task.id}-hideaway-report.md`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
   }
 
   function formatTime(iso: string): string {
@@ -615,6 +296,20 @@ export function WorkspaceDashboard({
     }
   }
 
+  const filteredTasks = tasks.filter((task) => {
+    const matchesType =
+      filterType === "전체" || task.projectType === filterType;
+    const matchesCategory =
+      filterCategory === "전체" || task.category === filterCategory;
+    const q = searchQuery.trim().toLowerCase();
+    const matchesQuery =
+      !q ||
+      task.title.toLowerCase().includes(q) ||
+      task.directive.toLowerCase().includes(q) ||
+      task.id.toLowerCase().includes(q);
+    return matchesType && matchesCategory && matchesQuery;
+  });
+
   const statusCounts: Record<"전체" | TaskStatus, number> = {
     전체: tasks.length,
     "진행 중": tasks.filter((t) => t.status === "진행 중").length,
@@ -626,7 +321,7 @@ export function WorkspaceDashboard({
 
   return (
     <div className="min-h-screen bg-[#090a0c] text-zinc-100">
-      <header className="no-print sticky top-0 z-40 border-b border-white/8 bg-[#090a0c]/85 backdrop-blur-md">
+      <header className="sticky top-0 z-40 border-b border-white/8 bg-[#090a0c]/85 backdrop-blur-md">
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-6">
           <div className="flex items-center gap-3">
             <BrandMark />
@@ -648,8 +343,8 @@ export function WorkspaceDashboard({
               </div>
               <p className="text-[11px] text-zinc-500">
                 {isAuthenticated
-                  ? `${ceoEmail ?? "CEO"} · 6인 AI 조직 + 파일·URL 실무 도구`
-                  : "공개 UI 미리보기 (실제 6인 AI 협업은 대표자 로그인 후 가능)"}
+                  ? `${ceoEmail ?? "CEO"} · 6인 AI 조직 · 연속 대화 · 0원 앱 빌더`
+                  : "공개 UI 미리보기 (실제 AI 협업·앱 생성은 대표자 로그인 후 가능)"}
               </p>
             </div>
           </div>
@@ -688,36 +383,67 @@ export function WorkspaceDashboard({
 
       <main className="mx-auto max-w-6xl space-y-6 px-6 py-8">
         {isAuthenticated && !hasGeminiApiKey && (
-          <div className="no-print flex items-start gap-3 rounded-2xl border border-amber-400/30 bg-amber-500/10 p-4 text-xs leading-relaxed text-amber-200">
+          <div className="flex items-start gap-3 rounded-2xl border border-amber-400/30 bg-amber-500/10 p-4 text-xs leading-relaxed text-amber-200">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
             <div>
               <p className="font-semibold text-amber-100">
                 GEMINI_API_KEY가 아직 서버에 설정되지 않았습니다
               </p>
               <p className="mt-1 text-amber-200/80">
-                오라클 서버의 <code>~/hideawaylab-web/.env.local</code> 파일에{" "}
-                <code>GEMINI_API_KEY=...</code>를 추가하고 재시작하면 실제 AI
-                협업이 시작됩니다.
+                오라클 서버 <code>~/hideawaylab-web/.env.local</code>에{" "}
+                <code>GEMINI_API_KEY=...</code>를 추가하고 재시작해 주세요.
               </p>
             </div>
           </div>
         )}
 
         {/* CEO Command Bar */}
-        <section className="no-print rounded-2xl border border-emerald-400/25 bg-gradient-to-br from-[#101616] to-[#0e1015] p-6">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        <section className="rounded-2xl border border-emerald-400/25 bg-gradient-to-br from-[#101616] to-[#0e1015] p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-xs font-medium text-emerald-300">
               <Sparkles className="h-4 w-4" />
-              <span>CEO COMMAND BAR · 6-AGENT + REAL-WORLD TOOLS</span>
+              <span>새 프로젝트 · 업무 지시</span>
             </div>
-            <span className="text-[11px] text-zinc-400">
-              이미지·PDF·CSV 첨부 &amp; 참고 URL 실시간 분석 지원
-            </span>
+
+            {/* Project Type Selector: General vs App */}
+            <div className="inline-flex rounded-xl border border-white/12 bg-black/45 p-1 text-xs">
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => handleSwitchProjectType("general")}
+                className={`rounded-lg px-3 py-1.5 font-medium transition ${
+                  projectType === "general"
+                    ? "bg-sky-500/25 text-sky-100"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                💬 일반 프로젝트 · 질문
+              </button>
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => handleSwitchProjectType("app")}
+                className={`rounded-lg px-3 py-1.5 font-medium transition ${
+                  projectType === "app"
+                    ? "bg-emerald-500/25 text-emerald-100"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                🚀 수익화 앱 · 웹서비스 (0원 파일럿)
+              </button>
+            </div>
           </div>
 
-          <h1 className="mt-2 text-xl font-bold text-white">
-            오늘 6인 AI 팀에게 어떤 프로젝트를 지시할까요?
+          <h1 className="mt-3 text-xl font-bold text-white">
+            {projectType === "general"
+              ? "일반 질문이나 비즈니스 과제를 지시하세요"
+              : "0원 파일럿으로 만들 앱·서비스 아이디어를 지시하세요"}
           </h1>
+          <p className="mt-1 text-xs text-zinc-400">
+            {projectType === "general"
+              ? "앱 개발로 억지 연결하지 않고 질문 자체에 정확히 답합니다. 완료 후 상세 창으로 바로 이동해 연속 대화를 이어갈 수 있습니다."
+              : "기보유 무료 서버(오라클·hideawaylab.kr) 기준으로 0원 파일럿 기획과 재무 분석을 완료한 뒤, 상세 창에서 바로 앱 코드까지 생성할 수 있습니다."}
+          </p>
 
           <form onSubmit={handleAddDirective} className="mt-4 space-y-3">
             <div className="flex flex-col gap-3 sm:flex-row">
@@ -726,7 +452,11 @@ export function WorkspaceDashboard({
                 value={directive}
                 onChange={(e) => setDirective(e.target.value)}
                 disabled={isSubmitting}
-                placeholder="예: 첨부한 경쟁 서비스 화면을 분석해 더 나은 수익화 앱을 기획하고 정확한 월 운영비·BEP를 계산해 줘"
+                placeholder={
+                  projectType === "general"
+                    ? "예: 1인 사업자가 종합소득세 신고 전에 매달 챙겨야 할 경비 정리 체크리스트와 절세 팁 정리해 줘"
+                    : "예: 1인 사업자용 영수증·경비 정리 파일럿 웹앱 기획하고 0원 출시 방안 분석해 줘"
+                }
                 className="flex-1 rounded-xl border border-white/12 bg-black/40 px-4 py-3 text-sm text-white placeholder:text-zinc-500 focus:border-emerald-400/60 focus:outline-none disabled:opacity-60"
               />
               <button
@@ -737,18 +467,18 @@ export function WorkspaceDashboard({
                 {isSubmitting ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    <span>협업·리뷰 중...</span>
+                    <span>6인 AI 협업 중...</span>
                   </>
                 ) : (
                   <>
                     <Send className="h-4 w-4" />
-                    <span>지시 보내기</span>
+                    <span>지시 시작</span>
                   </>
                 )}
               </button>
             </div>
 
-            {/* Category, Mode, Tiered Models, Tools Toggle */}
+            {/* Category, Mode, Tiered Models (with Free options + auto-fallback), Tools */}
             <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
               <label className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-black/30 px-3 py-1.5 text-zinc-400">
                 <FolderKanban className="h-3.5 w-3.5 text-emerald-400" />
@@ -806,7 +536,19 @@ export function WorkspaceDashboard({
                   className="bg-transparent font-medium text-white focus:outline-none"
                 >
                   <option value="gemini-4-hydrogen" className="bg-[#101217]">
-                    Hydrogen (무료 지원)
+                    Hydrogen (기본 · 429 자동 폴백)
+                  </option>
+                  <option
+                    value="gemini-3.5-flash-lite"
+                    className="bg-[#101217]"
+                  >
+                    Flash-Lite (무료 · 가장 안정적)
+                  </option>
+                  <option
+                    value="gemini-3.1-flash-lite"
+                    className="bg-[#101217]"
+                  >
+                    3.1 Flash-Lite (무료 · 경량)
                   </option>
                   <option value="gemini-4-argon" className="bg-[#101217]">
                     Argon (유료 전용)
@@ -827,11 +569,20 @@ export function WorkspaceDashboard({
                   }
                   className="bg-transparent font-medium text-zinc-100 focus:outline-none"
                 >
-                  <option value="gemini-3.5-flash-lite" className="bg-[#101217]">
-                    Flash-Lite (기본)
+                  <option
+                    value="gemini-3.5-flash-lite"
+                    className="bg-[#101217]"
+                  >
+                    Flash-Lite (무료 · 기본)
+                  </option>
+                  <option
+                    value="gemini-3.1-flash-lite"
+                    className="bg-[#101217]"
+                  >
+                    3.1 Flash-Lite (무료 · 경량)
                   </option>
                   <option value="gemini-4-hydrogen" className="bg-[#101217]">
-                    Hydrogen (상향)
+                    Hydrogen (상향 · 자동 폴백)
                   </option>
                 </select>
               </label>
@@ -871,13 +622,12 @@ export function WorkspaceDashboard({
               </button>
             </div>
 
-            {/* Phase 3 Real-World Tools Inputs (File Upload + Reference URLs) */}
             {(showToolsRow || attachedFile || referenceUrlsInput.trim()) && (
               <div className="grid gap-3 rounded-xl border border-teal-400/20 bg-black/35 p-3.5 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <label className="flex items-center gap-1.5 text-[11px] font-medium text-teal-300">
                     <Paperclip className="h-3.5 w-3.5" />
-                    <span>첨부 파일 분석 (이미지 · PDF · TXT/CSV/MD, 최대 5MB)</span>
+                    <span>첨부 파일 (이미지 · PDF · TXT/CSV/MD, 최대 5MB)</span>
                   </label>
                   <div className="flex items-center gap-2">
                     <input
@@ -893,18 +643,11 @@ export function WorkspaceDashboard({
                         type="button"
                         onClick={clearAttachedFile}
                         className="rounded-lg border border-white/10 p-1.5 text-zinc-400 hover:text-white"
-                        title="첨부 취소"
                       >
                         <X className="h-3.5 w-3.5" />
                       </button>
                     )}
                   </div>
-                  {attachedFile && (
-                    <p className="text-[11px] text-emerald-300">
-                      선택됨: {attachedFile.name} (
-                      {Math.max(1, Math.round(attachedFile.size / 1024))}KB)
-                    </p>
-                  )}
                 </div>
 
                 <div className="space-y-1.5">
@@ -913,7 +656,7 @@ export function WorkspaceDashboard({
                     className="flex items-center gap-1.5 text-[11px] font-medium text-teal-300"
                   >
                     <Globe className="h-3.5 w-3.5" />
-                    <span>참고 URL 실시간 분석 (최대 2개, 공백·쉼표 구분)</span>
+                    <span>참고 URL 실시간 분석 (최대 2개)</span>
                   </label>
                   <input
                     id="refUrls"
@@ -921,7 +664,7 @@ export function WorkspaceDashboard({
                     disabled={isSubmitting}
                     value={referenceUrlsInput}
                     onChange={(e) => setReferenceUrlsInput(e.target.value)}
-                    placeholder="https://example.com (경쟁사·참고 기사 링크)"
+                    placeholder="https://example.com"
                     className="w-full rounded-lg border border-white/12 bg-black/50 px-3 py-1.5 text-xs text-white placeholder:text-zinc-500 focus:border-teal-400/60 focus:outline-none"
                   />
                 </div>
@@ -933,8 +676,9 @@ export function WorkspaceDashboard({
             <div className="mt-4 flex items-center gap-2.5 rounded-xl border border-emerald-400/20 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
               <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
               <span>
-                첨부 자료 수집 → 6인 AI 팀 협업 및 재무 분석 → 품질 리뷰어 검수
-                (필요 시 재토론)를 실행 중입니다. 잠시만 기다려 주세요...
+                6인 AI 팀이 협업·리뷰를 진행 중입니다. (Hydrogen 한도 도달 시
+                Flash-Lite로 자동 전환) 완료되면 프로젝트 상세 창으로 바로
+                이동합니다...
               </span>
             </div>
           )}
@@ -948,7 +692,7 @@ export function WorkspaceDashboard({
         </section>
 
         {/* Status Summary */}
-        <section className="no-print grid grid-cols-2 gap-3 sm:grid-cols-5">
+        <section className="grid grid-cols-2 gap-3 sm:grid-cols-5">
           {(["전체", "회의 소집", "승인 대기", "완료", "오류"] as const).map(
             (label) => {
               const isUrgentMeeting =
@@ -980,87 +724,104 @@ export function WorkspaceDashboard({
           )}
         </section>
 
-        {/* 2-Column Workspace Board & Detail Report */}
-        <section className="grid gap-6 lg:grid-cols-[0.95fr_1.45fr]">
-          {/* Left: Task List with Category Filter & Search */}
-          <div className="no-print space-y-3">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-white">
+        {/* Full-Width Project Hub List — Clicking opens dedicated /workspace/[id] room */}
+        <section className="space-y-4">
+          <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+            <div>
+              <h2 className="text-base font-semibold text-white">
                 프로젝트 목록 ({filteredTasks.length}/{tasks.length})
               </h2>
-              <span className="text-[11px] text-zinc-500">
-                클릭하여 상세 보고서 확인
-              </span>
+              <p className="text-xs text-zinc-500">
+                프로젝트 카드를 클릭하면 상세 보고서 · 연속 대화 · 앱 생성 전용
+                작업실로 바로 이동합니다.
+              </p>
             </div>
 
-            <div className="space-y-2">
-              <div className="relative">
-                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="업무 제목 · 지시 내용 검색..."
-                  className="w-full rounded-xl border border-white/10 bg-[#101217] py-2 pl-8 pr-3 text-xs text-white placeholder:text-zinc-500 focus:border-emerald-400/50 focus:outline-none"
-                />
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {(["전체", ...CATEGORIES] as const).map((cat) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    onClick={() => setFilterCategory(cat)}
-                    className={`rounded-full border px-2.5 py-1 text-[11px] transition ${
-                      filterCategory === cat
-                        ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
-                        : "border-white/8 bg-white/[0.02] text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    {cat}
-                  </button>
-                ))}
-              </div>
+            <div className="relative w-full sm:w-72">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="프로젝트 제목 · 지시 검색..."
+                className="w-full rounded-xl border border-white/10 bg-[#101217] py-2 pl-8 pr-3 text-xs text-white placeholder:text-zinc-500 focus:border-emerald-400/50 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          {/* Type + Category Filters */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-full border border-white/10 bg-black/40 p-0.5 text-[11px]">
+              {(
+                [
+                  { id: "전체", label: "전체 유형" },
+                  { id: "general", label: "💬 일반 프로젝트" },
+                  { id: "app", label: "🚀 수익화 앱" },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setFilterType(item.id)}
+                  className={`rounded-full px-3 py-1 transition ${
+                    filterType === item.id
+                      ? "bg-white/15 font-medium text-white"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
             </div>
 
-            {filteredTasks.length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-white/12 bg-[#101217]/50 p-8 text-center text-xs text-zinc-400">
-                <Bot className="mx-auto h-7 w-7 text-zinc-600" />
-                <p className="mt-3 font-medium text-zinc-300">
-                  조건에 맞는 업무가 없습니다
-                </p>
-                <p className="mt-1 text-zinc-500">
-                  새 지시를 입력하거나 필터를 초기화해 보세요.
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-2.5">
-                {filteredTasks.map((task) => {
-                  const isSelected = selectedTask?.id === task.id;
-                  return (
-                    <button
-                      key={task.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedTaskId(task.id);
-                        setActionError(null);
-                      }}
-                      className={`w-full rounded-2xl border p-4 text-left transition ${
-                        isSelected
-                          ? task.status === "회의 소집"
-                            ? "border-rose-400/60 bg-rose-500/[0.09]"
-                            : "border-emerald-400/45 bg-emerald-500/[0.07]"
-                          : task.status === "회의 소집"
-                            ? "border-rose-400/30 bg-[#141015] hover:border-rose-400/50"
-                            : "border-white/8 bg-[#101217] hover:border-white/15"
-                      }`}
-                    >
+            <div className="flex flex-wrap gap-1.5">
+              {(["전체", ...CATEGORIES] as const).map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setFilterCategory(cat)}
+                  className={`rounded-full border px-2.5 py-1 text-[11px] transition ${
+                    filterCategory === cat
+                      ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
+                      : "border-white/8 bg-white/[0.02] text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {filteredTasks.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-white/12 bg-[#101217]/50 p-12 text-center text-xs text-zinc-400">
+              <Bot className="mx-auto h-8 w-8 text-zinc-600" />
+              <p className="mt-3 text-sm font-medium text-zinc-300">
+                표시할 프로젝트가 없습니다
+              </p>
+              <p className="mt-1 text-zinc-500">
+                상단에서 일반 질문이나 0원 파일럿 앱 프로젝트를 새로 지시해
+                보세요.
+              </p>
+            </div>
+          ) : (
+            <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+              {filteredTasks.map((task) => {
+                const cardBody = (
+                  <>
+                    <div>
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5">
                           <span className="font-mono text-[11px] text-zinc-500">
                             {task.id}
                           </span>
-                          <span className="rounded bg-white/6 px-1.5 py-0.5 text-[10px] text-zinc-400">
-                            {task.category}
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                              task.projectType === "general"
+                                ? "bg-sky-500/15 text-sky-300"
+                                : "bg-emerald-500/15 text-emerald-300"
+                            }`}
+                          >
+                            {task.projectType === "general" ? "일반" : "앱"}
                           </span>
                         </div>
                         <span
@@ -1089,418 +850,80 @@ export function WorkspaceDashboard({
                         </span>
                       </div>
 
-                      <h3 className="mt-2 line-clamp-2 text-sm font-semibold text-white">
+                      <h3 className="mt-3 line-clamp-2 break-keep text-base font-semibold text-white group-hover:text-emerald-200">
                         {task.title}
                       </h3>
-
-                      <div className="mt-2.5 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
-                        <span className="flex items-center gap-2 truncate">
-                          {task.reviewScore !== null && (
-                            <span className="text-emerald-300/90">
-                              {task.reviewScore}점
-                            </span>
-                          )}
-                          {task.attachmentName && (
-                            <span className="inline-flex items-center gap-0.5 text-teal-300">
-                              <Paperclip className="h-3 w-3" />
-                              파일
-                            </span>
-                          )}
-                          {task.referenceUrls.length > 0 && (
-                            <span className="inline-flex items-center gap-0.5 text-teal-300">
-                              <Globe className="h-3 w-3" />
-                              URL {task.referenceUrls.length}
-                            </span>
-                          )}
-                        </span>
-                        <span className="shrink-0">
-                          {formatTime(task.updatedAt)}
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Right: Selected Task Detail & Human-in-the-Loop */}
-          <div className="print-report rounded-2xl border border-white/10 bg-[#101217] p-6">
-            {!selectedTask ? (
-              <div className="flex h-64 flex-col items-center justify-center text-center text-xs text-zinc-500">
-                <FileText className="h-8 w-8 text-zinc-700" />
-                <p className="mt-3">
-                  좌측에서 업무를 선택하면 마크다운 보고서와 재무 분석이
-                  표시됩니다.
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-5">
-                {/* Task Header */}
-                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-white/8 pb-4">
-                  <div className="space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-xs text-emerald-400">
-                        {selectedTask.id}
-                      </span>
-                      <span className="rounded-md border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] text-zinc-300">
-                        {selectedTask.category}
-                      </span>
-                      {selectedTask.reviewScore !== null && (
-                        <span
-                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-medium ${
-                            selectedTask.reviewScore >= 85
-                              ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-300"
-                              : "border-rose-400/30 bg-rose-500/10 text-rose-200"
-                          }`}
-                        >
-                          <Award className="h-3 w-3" />
-                          리뷰어 {selectedTask.reviewScore}점 (
-                          {selectedTask.reviewRounds}라운드)
-                        </span>
-                      )}
+                      <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-zinc-400">
+                        {task.directive}
+                      </p>
                     </div>
-                    <h2 className="break-keep text-lg font-bold text-white">
-                      {selectedTask.title}
-                    </h2>
-                    <p className="text-xs leading-relaxed text-zinc-400">
-                      <span className="text-zinc-500">대표 지시: </span>
-                      {selectedTask.directive}
-                    </p>
 
-                    {(selectedTask.attachmentName ||
-                      selectedTask.referenceUrls.length > 0) && (
-                      <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">
-                        {selectedTask.attachmentName && (
-                          <span className="inline-flex items-center gap-1 rounded-md border border-teal-400/25 bg-teal-500/10 px-2 py-0.5 text-teal-200">
-                            <Paperclip className="h-3 w-3" />
-                            {selectedTask.attachmentName}
+                    <div className="mt-5 space-y-2.5 border-t border-white/8 pt-3 text-[11px] text-zinc-500">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="rounded bg-white/6 px-2 py-0.5 text-zinc-300">
+                          {task.category}
+                        </span>
+                        {task.reviewScore !== null && (
+                          <span className="text-emerald-300">
+                            리뷰 {task.reviewScore}점
                           </span>
                         )}
-                        {selectedTask.referenceUrls.map((url) => (
-                          <a
-                            key={url}
-                            href={url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 rounded-md border border-teal-400/25 bg-teal-500/10 px-2 py-0.5 text-teal-200 hover:bg-teal-500/20"
-                          >
-                            <Globe className="h-3 w-3" />
-                            <span className="max-w-[180px] truncate">{url}</span>
-                          </a>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Export & Action Toolbar */}
-                  <div className="no-print flex flex-wrap items-center gap-1.5">
-                    {(selectedTask.finalReport ||
-                      selectedTask.financeSummary) && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => handleCopyReport(selectedTask)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-white/5 px-2.5 py-1.5 text-xs text-zinc-300 transition hover:bg-white/10"
-                          title="현재 탭 복사"
-                        >
-                          {copiedId === selectedTask.id ? (
-                            <>
-                              <Check className="h-3.5 w-3.5 text-emerald-400" />
-                              <span className="text-emerald-300">복사됨</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="h-3.5 w-3.5" />
-                              <span>복사</span>
-                            </>
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDownloadMarkdown(selectedTask)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-white/5 px-2.5 py-1.5 text-xs text-zinc-300 transition hover:bg-white/10"
-                          title="마크다운(.md) 통합 문서 저장"
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                          <span>MD</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => window.print()}
-                          className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-white/5 px-2.5 py-1.5 text-xs text-zinc-300 transition hover:bg-white/10"
-                          title="PDF 저장 또는 인쇄"
-                        >
-                          <Printer className="h-3.5 w-3.5" />
-                          <span>PDF</span>
-                        </button>
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      disabled={busyTaskId === selectedTask.id}
-                      onClick={() => handleDelete(selectedTask.id)}
-                      className="inline-flex items-center justify-center rounded-lg border border-white/10 p-1.5 text-zinc-500 transition hover:border-red-400/40 hover:bg-red-500/10 hover:text-red-300"
-                      title="업무 삭제"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
-                  </div>
-                </div>
-
-                {/* Emergency Meeting Callout Panel */}
-                {selectedTask.status === "회의 소집" &&
-                  selectedTask.meetingAgenda && (
-                    <div className="space-y-4 rounded-2xl border border-rose-400/45 bg-gradient-to-br from-rose-500/15 via-amber-500/[0.07] to-[#121015] p-5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 text-xs font-semibold text-rose-200">
-                          <BellRing className="h-4 w-4 text-rose-300" />
-                          <span>
-                            품질 리뷰어 긴급 회의 소집 · 대표님 결정 요청
+                        {(task.messageCount ?? 0) > 0 && (
+                          <span className="inline-flex items-center gap-0.5 text-sky-300">
+                            <MessageCircle className="h-3 w-3" />
+                            대화 {task.messageCount}
                           </span>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={busyTaskId === selectedTask.id}
-                          onClick={() => handleApprove(selectedTask.id)}
-                          className="no-print inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-60"
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          <span>이 수준으로 승인</span>
-                        </button>
-                      </div>
-
-                      <div className="rounded-xl border border-white/10 bg-black/40 p-4">
-                        <MarkdownRenderer
-                          content={selectedTask.meetingAgenda}
-                          compact
-                        />
-                      </div>
-
-                      {isAuthenticated && (
-                        <form
-                          onSubmit={(e) =>
-                            handleGuidedDebate(e, selectedTask.id)
-                          }
-                          className="no-print flex flex-col gap-2 sm:flex-row"
-                        >
-                          <input
-                            type="text"
-                            value={meetingGuidance}
-                            onChange={(e) => setMeetingGuidance(e.target.value)}
-                            disabled={busyTaskId === selectedTask.id}
-                            placeholder="대표님 회의 지침 입력 (예: 월 운영비 2만 원 이하 기준으로 기능 줄여서 1라운드 더 토론해 줘)"
-                            className="flex-1 rounded-xl border border-rose-300/25 bg-black/50 px-3.5 py-2.5 text-xs text-white placeholder:text-zinc-400 focus:border-rose-400/60 focus:outline-none"
-                          />
-                          <button
-                            type="submit"
-                            disabled={
-                              busyTaskId === selectedTask.id ||
-                              !meetingGuidance.trim()
-                            }
-                            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-rose-500 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-rose-400 disabled:cursor-not-allowed disabled:opacity-50"
-                          >
-                            {busyTaskId === selectedTask.id ? (
-                              <>
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                <span>추가 토론 중...</span>
-                              </>
-                            ) : (
-                              <>
-                                <MessagesSquare className="h-3.5 w-3.5" />
-                                <span>추가 토론 지시</span>
-                              </>
-                            )}
-                          </button>
-                        </form>
-                      )}
-                    </div>
-                  )}
-
-                {/* Error Banner + Retry */}
-                {selectedTask.errorMessage && (
-                  <div className="no-print flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-400/25 bg-red-500/10 p-4 text-xs text-red-200">
-                    <div className="flex items-start gap-2">
-                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-300" />
-                      <p>{selectedTask.errorMessage}</p>
-                    </div>
-                    {isAuthenticated && (
-                      <button
-                        type="button"
-                        disabled={busyTaskId === selectedTask.id}
-                        onClick={() => handleRetry(selectedTask.id)}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-red-500/20 px-3 py-1.5 font-medium text-red-100 transition hover:bg-red-500/30"
-                      >
-                        <RefreshCw
-                          className={`h-3.5 w-3.5 ${busyTaskId === selectedTask.id ? "animate-spin" : ""}`}
-                        />
-                        <span>다시 실행</span>
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {/* 3 Tabs */}
-                <div className="no-print flex flex-wrap items-center gap-2 border-b border-white/8 pb-3">
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab("report")}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                      activeTab === "report"
-                        ? "bg-white/12 text-white"
-                        : "text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    <FileText className="h-3.5 w-3.5" />
-                    <span>총괄 PM 최종 보고서</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab("finance")}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                      activeTab === "finance"
-                        ? "bg-cyan-500/20 text-cyan-200"
-                        : "text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    <Calculator className="h-3.5 w-3.5" />
-                    <span>재무 · 비용 분석</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab("logs")}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                      activeTab === "logs"
-                        ? "bg-white/12 text-white"
-                        : "text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    <MessagesSquare className="h-3.5 w-3.5" />
-                    <span>토론 · 리뷰 로그 ({selectedTask.logs.length})</span>
-                  </button>
-                </div>
-
-                {/* Rendered Markdown Content Area */}
-                {activeTab === "report" && (
-                  <div className="rounded-xl border border-white/8 bg-black/30 p-5">
-                    {selectedTask.finalReport ? (
-                      <MarkdownRenderer content={selectedTask.finalReport} />
-                    ) : (
-                      <p className="text-xs text-zinc-500">
-                        아직 최종 보고서가 생성되지 않았습니다. 토론·리뷰 로그
-                        탭에서 진행 내역을 확인해 주세요.
-                      </p>
-                    )}
-                  </div>
-                )}
-
-                {activeTab === "finance" && (
-                  <div className="rounded-xl border border-cyan-400/20 bg-cyan-950/15 p-5">
-                    <div className="mb-3 flex items-center gap-2 text-xs font-semibold text-cyan-300">
-                      <Calculator className="h-4 w-4" />
-                      <span>재무 분석가 AI 정밀 비용 · 손익 보고</span>
-                    </div>
-                    {selectedTask.financeSummary ? (
-                      <MarkdownRenderer content={selectedTask.financeSummary} />
-                    ) : (
-                      <p className="text-xs text-zinc-400">
-                        이 업무에는 저장된 재무 분석 요약이 없습니다.
-                      </p>
-                    )}
-                  </div>
-                )}
-
-                {activeTab === "logs" && (
-                  <div className="space-y-3">
-                    {selectedTask.logs.map((log) => (
-                      <div
-                        key={log.id}
-                        className="rounded-xl border border-white/8 bg-black/30 p-4"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
-                                roleBadgeStyles[log.agentRole] ??
-                                "border-white/15 bg-white/5 text-zinc-300"
-                              }`}
-                            >
-                              <Bot className="h-3 w-3" />
-                              {log.agentRole}
-                            </span>
-                            <span className="text-xs font-medium text-zinc-200">
-                              {log.stepTitle}
-                            </span>
-                          </div>
-                          <span className="text-[11px] text-zinc-500">
-                            {formatTime(log.createdAt)}
+                        )}
+                        {(task.appVersionCount ?? 0) > 0 && (
+                          <span className="inline-flex items-center gap-0.5 text-emerald-300">
+                            <Rocket className="h-3 w-3" />
+                            앱 v{task.appVersionCount}
                           </span>
-                        </div>
-                        <div className="mt-3">
-                          <MarkdownRenderer content={log.content} compact />
-                        </div>
+                        )}
                       </div>
-                    ))}
-                  </div>
-                )}
 
-                {/* Human-in-the-Loop Approval / Direct Revision Controls */}
-                <div className="no-print space-y-3 border-t border-white/8 pt-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-2 text-xs text-zinc-400">
-                      <UserCheck className="h-4 w-4 text-emerald-400" />
-                      <span>대표자 최종 검수 (Human-in-the-Loop)</span>
+                      <div className="flex items-center justify-between">
+                        <span>{formatTime(task.updatedAt)}</span>
+                        <span className="inline-flex items-center gap-1 font-medium text-emerald-300 transition group-hover:translate-x-0.5">
+                          <span>상세 작업실 열기</span>
+                          <ArrowRight className="h-3.5 w-3.5" />
+                        </span>
+                      </div>
                     </div>
+                  </>
+                );
 
-                    {selectedTask.status !== "완료" && (
-                      <button
-                        type="button"
-                        disabled={busyTaskId === selectedTask.id}
-                        onClick={() => handleApprove(selectedTask.id)}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-60"
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        <span>대표 최종 승인</span>
-                      </button>
-                    )}
-                  </div>
+                const cardClasses = `group flex flex-col justify-between rounded-2xl border p-5 text-left transition ${
+                  task.status === "회의 소집"
+                    ? "border-rose-400/40 bg-[#151016] hover:border-rose-400/70"
+                    : "border-white/8 bg-[#101217] hover:border-emerald-400/40 hover:bg-[#131720]"
+                }`;
 
-                  <form
-                    onSubmit={(e) => handleRevise(e, selectedTask.id)}
-                    className="flex flex-col gap-2 sm:flex-row"
-                  >
-                    <input
-                      type="text"
-                      value={revisionText}
-                      onChange={(e) => setRevisionText(e.target.value)}
-                      disabled={busyTaskId === selectedTask.id}
-                      placeholder="직접 수정 지시 입력 (예: 월 구독료를 3,900원으로 낮춰서 손익분기점 다시 계산해 줘)"
-                      className="flex-1 rounded-xl border border-white/12 bg-black/40 px-3.5 py-2.5 text-xs text-white placeholder:text-zinc-500 focus:border-emerald-400/60 focus:outline-none disabled:opacity-60"
-                    />
-                    <button
-                      type="submit"
-                      disabled={
-                        busyTaskId === selectedTask.id || !revisionText.trim()
-                      }
-                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-white/8 px-4 py-2.5 text-xs font-medium text-white transition hover:bg-white/15 disabled:cursor-not-allowed disabled:opacity-50"
+                if (isAuthenticated) {
+                  return (
+                    <Link
+                      key={task.id}
+                      href={`/workspace/${task.id}`}
+                      className={cardClasses}
                     >
-                      {busyTaskId === selectedTask.id ? (
-                        <>
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          <span>반영 중...</span>
-                        </>
-                      ) : (
-                        <>
-                          <MessageSquarePlus className="h-3.5 w-3.5" />
-                          <span>직접 수정 지시</span>
-                        </>
-                      )}
-                    </button>
-                  </form>
-                </div>
-              </div>
-            )}
-          </div>
+                      {cardBody}
+                    </Link>
+                  );
+                }
+
+                return (
+                  <button
+                    key={task.id}
+                    type="button"
+                    onClick={() => setPreviewOpenTaskId(task.id)}
+                    className={cardClasses}
+                  >
+                    {cardBody}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </section>
       </main>
     </div>

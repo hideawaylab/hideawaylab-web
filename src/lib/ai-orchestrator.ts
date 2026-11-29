@@ -1,9 +1,17 @@
 import { GoogleGenAI } from "@google/genai";
 import {
   addAgentLog,
+  addProjectMessage,
+  createGeneratedAppVersion,
   getTaskWithLogs,
+  listGeneratedApps,
+  listProjectMessages,
   updateTask,
+  type AgentRoleName,
+  type GeneratedAppRecord,
   type LeaderModelId,
+  type ProjectMessageRecord,
+  type ProjectType,
   type TaskMode,
   type WorkerModelId,
   type WorkspaceTaskRecord,
@@ -12,16 +20,32 @@ import { fetchReferenceUrls } from "./web-tools";
 
 export const ALLOWED_LEADER_MODELS: readonly LeaderModelId[] = [
   "gemini-4-hydrogen",
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
   "gemini-4-argon",
   "gemini-4-neon",
 ] as const;
 
 export const ALLOWED_WORKER_MODELS: readonly WorkerModelId[] = [
   "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
   "gemini-4-hydrogen",
 ] as const;
 
 export const ALLOWED_MODES: readonly TaskMode[] = ["fast", "deep"] as const;
+export const ALLOWED_PROJECT_TYPES: readonly ProjectType[] = [
+  "general",
+  "app",
+] as const;
+
+export const FOLLOWUP_AGENTS: readonly AgentRoleName[] = [
+  "총괄 PM AI",
+  "기획 · 리서치 AI",
+  "개발 AI",
+  "마케팅 · 카피 AI",
+  "재무 분석가 AI",
+  "품질 리뷰어 AI",
+] as const;
 
 export interface UploadedAttachment {
   name: string;
@@ -53,6 +77,20 @@ function getClient(): GoogleGenAI {
   return new GoogleGenAI({ apiKey });
 }
 
+function isQuotaOrRateLimitError(error: unknown): boolean {
+  const raw = error instanceof Error ? error.message : String(error);
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes("429") ||
+    lower.includes("resource_exhausted") ||
+    lower.includes("rate limit") ||
+    lower.includes("quota") ||
+    lower.includes("too many requests") ||
+    lower.includes("overloaded") ||
+    lower.includes("503")
+  );
+}
+
 function formatGeminiError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
   const lower = raw.toLowerCase();
@@ -62,16 +100,11 @@ function formatGeminiError(error: unknown): string {
     lower.includes("billing") ||
     lower.includes("paid tier")
   ) {
-    return "선택하신 고성능 모델(Argon/Neon)은 유료 결제(Paid Tier) API 키 전용입니다. 무료 티어에서는 리더 모델을 'Gemini 4 Hydrogen'으로 선택해 주세요.";
+    return "선택하신 고성능 모델(Argon/Neon)은 유료 결제(Paid Tier) API 키 전용입니다. 무료 티어에서는 'Gemini 4 Hydrogen' 또는 'Flash-Lite'를 선택해 주세요.";
   }
 
-  if (
-    lower.includes("429") ||
-    lower.includes("resource_exhausted") ||
-    lower.includes("rate limit") ||
-    lower.includes("quota")
-  ) {
-    return "Gemini API 요청 한도(무료 티어 분당/일일 제한)에 도달했습니다. 30초~1분 뒤 '다시 실행'을 누르거나, 빠른 협업 모드 + 리뷰 라운드 1~2회로 실행해 보세요.";
+  if (isQuotaOrRateLimitError(error)) {
+    return "무료 티어 API 사용량 한도(분당/일일 제한)에 도달했습니다. 자동 폴백 모델까지 한도에 걸린 상태이므로 1분 뒤 '다시 실행'을 누르거나, PM·리뷰어 모델을 'Flash-Lite'로 선택해 보세요.";
   }
 
   if (
@@ -90,6 +123,96 @@ async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function getFallbackChain(requestedModel: string): string[] {
+  const chain = [requestedModel];
+  if (requestedModel !== "gemini-3.5-flash-lite") {
+    chain.push("gemini-3.5-flash-lite");
+  }
+  if (requestedModel !== "gemini-3.1-flash-lite") {
+    chain.push("gemini-3.1-flash-lite");
+  }
+  return chain;
+}
+
+type MultimodalBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mime_type: string }
+  | { type: "document"; data: string; mime_type: "application/pdf" };
+
+interface SafeInteractionRequest {
+  model: string;
+  system_instruction: string;
+  input: string | MultimodalBlock[];
+  response_format?: {
+    type: "text";
+    mime_type: "application/json";
+    schema: Record<string, unknown>;
+  };
+  max_output_tokens?: number;
+}
+
+interface SafeInteractionResponse {
+  outputText: string;
+  usedModel: string;
+  fellBackFrom?: string;
+}
+
+/**
+ * Calls Gemini Interactions API and automatically falls back from Hydrogen -> Flash-Lite
+ * when Free Tier quota / 429 rate-limit errors occur so multi-agent workflows finish cleanly.
+ */
+async function callGeminiWithFallback(
+  ai: GoogleGenAI,
+  req: SafeInteractionRequest,
+  taskIdForNotice?: string
+): Promise<SafeInteractionResponse> {
+  const candidates = getFallbackChain(req.model);
+  let lastError: unknown;
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidateModel = candidates[i];
+    try {
+      const interaction = await ai.interactions.create({
+        model: candidateModel,
+        store: false,
+        system_instruction: req.system_instruction,
+        input: req.input,
+        ...(req.response_format ? { response_format: req.response_format } : {}),
+        generation_config: {
+          max_output_tokens: req.max_output_tokens ?? 2800,
+        },
+      });
+
+      const fellBackFrom = i > 0 ? req.model : undefined;
+      if (fellBackFrom && taskIdForNotice) {
+        addAgentLog({
+          taskId: taskIdForNotice,
+          agentRole: "실무 도구",
+          stepTitle: `자동 모델 전환 (${fellBackFrom} → ${candidateModel})`,
+          content: `\`${fellBackFrom}\`의 무료 티어 일시 한도(429)에 도달하여 \`${candidateModel}\`로 자동 전환해 작업을 중단 없이 이어서 완료했습니다.`,
+        });
+      }
+
+      return {
+        outputText: interaction.output_text?.trim() ?? "",
+        usedModel: candidateModel,
+        fellBackFrom,
+      };
+    } catch (error) {
+      lastError = error;
+      const canFallback =
+        i < candidates.length - 1 && isQuotaOrRateLimitError(error);
+      if (canFallback) {
+        await sleep(1500);
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  throw lastError ?? new Error("Gemini API 호출에 실패했습니다.");
+}
+
 function parseJsonSafe<T>(text: string): T | null {
   try {
     return JSON.parse(text) as T;
@@ -106,11 +229,6 @@ function parseJsonSafe<T>(text: string): T | null {
     return null;
   }
 }
-
-type MultimodalBlock =
-  | { type: "text"; text: string }
-  | { type: "image"; data: string; mime_type: string }
-  | { type: "document"; data: string; mime_type: "application/pdf" };
 
 function buildModelInput(
   promptText: string,
@@ -155,6 +273,25 @@ function buildModelInput(
   return promptText;
 }
 
+const ZERO_COST_PILOT_FINANCE_GUIDE = [
+  "재무 분석가 AI 핵심 원칙 — '0원 파일럿 최소 비용 우선':",
+  "하이드어웨이 랩은 이미 아래 무료/기보유 인프라를 확보하고 있으므로, 아래 항목에는 절대 불필요한 비용을 중복 책정하지 마세요:",
+  "- 서버: 오라클 클라우드 Always Free ARM 서버 보유 (추가 비용 0원)",
+  "- 도메인/호스팅: hideawaylab.kr 및 하위 경로(/apps/...)·서브도메인 무제한 보유 (추가 비용 0원)",
+  "- AI API: Gemini API Free Tier 보유 (파일럿 단계 0원)",
+  "- 코드/DB: GitHub + SQLite 로컬 DB 보유 (0원)",
+  "",
+  "반드시 아래 2단계로 명확히 나누어 보고하세요:",
+  "1) **[1단계: 0원 파일럿 개발·출시 비용]** — 기보유 자산과 무료 도구만으로 출시할 때 실제 추가 지출이 필요한 항목만 적고, 무료로 가능한 항목은 '0원 (기보유/무료)'로 표기하세요. 불필요한 유료 SaaS·앱스토어 연회비·유료 서버비를 억지로 넣지 마세요.",
+  "2) **[2단계: 추후 정식 확장·수익화 전환 시 선택 비용]** — 사용자가 늘어나 무료 한도를 넘거나, 추후 대표님이 정식 결제(PG)·스토어 출시·유료 광고를 선택할 때 *그때 비로소* 발생하는 변동비·손익분기점(BEP)만 별도로 분리해 제시하세요.",
+].join("\n");
+
+const GENERAL_PROJECT_FINANCE_GUIDE = [
+  "재무 분석가 AI 핵심 원칙 (일반 프로젝트 · 질문 모드):",
+  "1) 대표님의 질문이나 일반 업무가 별도의 지출·예산이 필요 없는 주제라면 억지로 비용 표나 구독 모델을 만들지 말고, '추가 발생 비용: 0원 (비용 이슈 없음)'으로 간결하게 보고하세요.",
+  "2) 만약 실행에 비용이 수반되는 일반 사업·프로젝트라면, 하이드어웨이 랩 기보유 무료 자원(오라클 서버·hideawaylab.kr·무료 툴)을 최우선 활용해 0원/최소 비용으로 시작하는 현실적 방안과 추후 확장 비용만 구분해 보고하세요.",
+].join("\n");
+
 interface FastWorkersResult {
   title: string;
   researchOutput: string;
@@ -188,14 +325,11 @@ interface DebateResult {
   agreedChanges: string;
 }
 
-const FINANCE_GUIDANCE = [
-  "재무 분석가 AI는 반드시 마크다운 표와 구체적 원화(KRW)/달러(USD) 수치·계산 근거로 아래 5가지를 작성해야 합니다:",
-  "1) 초기 구축 비용 (도메인, 디자인/개발 툴, 스토어 등록비 등 일회성 비용)",
-  "2) 월 고정 및 변동 운영비 (오라클 무료 서버 vs 유료 확장 시점, Gemini API 예상 토큰 비용, 결제 수수료, 외부 서비스 비용)",
-  "3) 무료 티어(0원)로 버틸 수 있는 최대 사용자 수 및 유료 전환 임계점",
-  "4) 손익분기점(BEP) — 단가/구독가 가정 및 필요 유료 고객 수",
-  "5) 3단계 수익 시나리오 (보수적 / 기본 / 낙관적) 및 비용 절감 권고안",
-].join("\n");
+interface GeneratedAppPayload {
+  appName: string;
+  summary: string;
+  htmlCode: string;
+}
 
 async function gatherToolContext(
   task: WorkspaceTaskRecord,
@@ -256,7 +390,17 @@ async function runInitialDraft(
   toolContextText: string,
   attachment?: UploadedAttachment | null
 ): Promise<{ draftReport: string; financeSummary: string; title: string }> {
+  const isGeneral = task.projectType === "general";
+  const financeGuide = isGeneral
+    ? GENERAL_PROJECT_FINANCE_GUIDE
+    : ZERO_COST_PILOT_FINANCE_GUIDE;
+
+  const projectModeNote = isGeneral
+    ? "⚠️ [일반 프로젝트 · 질문 모드]: 앱 개발이나 유료 구독 모델을 억지로 연결하지 마세요! 대표님이 물으신 주제와 목적 그 자체에 정확히 부합하는 실용적인 분석·답변·실행안을 작성하세요."
+    : "🚀 [수익화 앱 · 웹서비스 모드]: 0원 파일럿 웹앱(오라클 무료 서버 + hideawaylab.kr/apps 배포 가능)을 최우선 목표로 구체적인 기능 명세(PRD), 기술 설계, 0원 출시 전략, 최소 비용 재무 계획을 작성하세요.";
+
   const directiveHeader = [
+    projectModeNote,
     `카테고리: ${task.category}`,
     `대표자 업무 지시:\n${task.directive}`,
     toolContextText ? `\n[실무 도구 수집 자료]\n${toolContextText}` : "",
@@ -265,46 +409,45 @@ async function runInitialDraft(
     .join("\n");
 
   if (task.mode === "deep") {
-    const pmBreak = await ai.interactions.create({
-      model: task.leaderModel,
-      store: false,
-      system_instruction:
-        "당신은 하이드어웨이 랩(앱 개발 및 다양한 수익화 비즈니스 랩)의 총괄 PM AI입니다. 대표자(신정우)의 지시와 첨부·참고 자료를 분석하고 기획·개발·마케팅·재무 분석가 4명에게 전달할 구체적 작업 지시서를 JSON으로 작성하세요.",
-      input: buildModelInput(directiveHeader, attachment),
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            title: { type: "string", description: "25자 이내 한국어 제목" },
-            pmPlan: { type: "string", description: "전체 목표, 핵심 성공 기준, 우선순위" },
-            researchBrief: { type: "string", description: "기획·리서치 AI 지시사항" },
-            engineeringBrief: { type: "string", description: "개발 AI 지시사항" },
-            growthBrief: { type: "string", description: "마케팅·카피 AI 지시사항" },
-            financeBrief: {
-              type: "string",
-              description: "재무 분석가 AI 지시사항 (정확한 비용 산출 포인트 포함)",
+    const pmBreak = await callGeminiWithFallback(
+      ai,
+      {
+        model: task.leaderModel,
+        system_instruction: isGeneral
+          ? "당신은 하이드어웨이 랩의 총괄 PM AI입니다. 대표자의 일반 질문·프로젝트 지시를 정확히 파악하고(앱 개발로 억지 유도 금지!), 4명의 전문 AI(기획·리서치 / 실행·도구 / 커뮤니케이션·마케팅 / 재무)에게 주제에 맞는 작업 지시서를 JSON으로 작성하세요."
+          : "당신은 하이드어웨이 랩의 총괄 PM AI입니다. 대표자의 앱·서비스 지시를 분석하고 '0원 파일럿 개발'을 전제로 기획·개발·마케팅·재무 AI에게 구체적 작업 지시서를 JSON으로 작성하세요.",
+        input: buildModelInput(directiveHeader, attachment),
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              title: { type: "string", description: "25자 이내 한국어 제목" },
+              pmPlan: { type: "string", description: "전체 목표, 핵심 답변 방향, 우선순위" },
+              researchBrief: { type: "string", description: "기획·리서치 AI 지시사항" },
+              engineeringBrief: { type: "string", description: "개발/실행 AI 지시사항" },
+              growthBrief: { type: "string", description: "마케팅/커뮤니케이션 AI 지시사항" },
+              financeBrief: { type: "string", description: "재무 분석가 AI 지시사항" },
             },
+            required: [
+              "title",
+              "pmPlan",
+              "researchBrief",
+              "engineeringBrief",
+              "growthBrief",
+              "financeBrief",
+            ],
           },
-          required: [
-            "title",
-            "pmPlan",
-            "researchBrief",
-            "engineeringBrief",
-            "growthBrief",
-            "financeBrief",
-          ],
         },
+        max_output_tokens: 2048,
       },
-      generation_config: { max_output_tokens: 2048 },
-    });
+      task.id
+    );
 
-    const pmData = parseJsonSafe<DeepPmBreakdown>(
-      pmBreak.output_text ?? ""
-    ) ?? {
+    const pmData = parseJsonSafe<DeepPmBreakdown>(pmBreak.outputText) ?? {
       title: task.title,
-      pmPlan: pmBreak.output_text?.trim() || "업무 분해 완료",
+      pmPlan: pmBreak.outputText || "업무 분해 완료",
       researchBrief: task.directive,
       engineeringBrief: task.directive,
       growthBrief: task.directive,
@@ -315,217 +458,253 @@ async function runInitialDraft(
     addAgentLog({
       taskId: task.id,
       agentRole: "총괄 PM AI",
-      stepTitle: `1단계 · 요구사항 분해 (${task.leaderModel})`,
+      stepTitle: `1단계 · 요구사항 분해 (${pmBreak.usedModel})`,
       content: pmData.pmPlan,
     });
     updateTask(task.id, { title: resolvedTitle });
 
     await sleep(STEP_DELAY_MS);
 
-    const researchStep = await ai.interactions.create({
-      model: task.workerModel,
-      store: false,
-      system_instruction:
-        "당신은 하이드어웨이 랩의 기획·리서치 AI입니다. 1인 AI 비즈니스 랩이 바로 실행할 수 있도록 시장 문제, 타깃 고객, 핵심 MVP/사업 구조, 수익화 모델을 마크다운으로 깔끔하게 작성하세요.",
-      input: buildModelInput(
-        `${directiveHeader}\n\nPM 지시사항: ${pmData.researchBrief}`,
-        attachment
-      ),
-      generation_config: { max_output_tokens: 2048 },
-    });
+    const researchStep = await callGeminiWithFallback(
+      ai,
+      {
+        model: task.workerModel,
+        system_instruction: isGeneral
+          ? "당신은 하이드어웨이 랩의 기획·리서치 AI입니다. 앱 개발로 억지 유도하지 말고, 대표자의 일반 질문·프로젝트 주제 자체에 대한 깊이 있는 리서치, 핵심 인사이트, 실행 방안을 마크다운으로 작성하세요."
+          : "당신은 하이드어웨이 랩의 기획·리서치 AI입니다. 1인 기업이 0원 파일럿으로 바로 만들 수 있는 핵심 MVP 기능(PRD), 화면 흐름, 타깃 고객을 마크다운으로 작성하세요.",
+        input: buildModelInput(
+          `${directiveHeader}\n\nPM 지시사항: ${pmData.researchBrief}`,
+          attachment
+        ),
+        max_output_tokens: 2048,
+      },
+      task.id
+    );
     const researchText =
-      researchStep.output_text?.trim() || "기획 산출물을 생성하지 못했습니다.";
+      researchStep.outputText || "기획 산출물을 생성하지 못했습니다.";
     addAgentLog({
       taskId: task.id,
       agentRole: "기획 · 리서치 AI",
-      stepTitle: `2단계 · 시장 리서치 및 기획 (${task.workerModel})`,
+      stepTitle: `2단계 · 리서치 및 핵심 기획 (${researchStep.usedModel})`,
       content: researchText,
     });
 
     await sleep(STEP_DELAY_MS);
 
-    const engineeringStep = await ai.interactions.create({
-      model: task.workerModel,
-      store: false,
-      system_instruction:
-        "당신은 하이드어웨이 랩의 개발 AI입니다. Next.js, TypeScript, 오라클 클라우드 무료 서버 등 1인 실행에 최적화된 기술 스택, 구현/자동화 아키텍처, 일정 및 리스크를 마크다운으로 작성하세요.",
-      input: buildModelInput(
-        `${directiveHeader}\n\nPM 지시사항: ${pmData.engineeringBrief}\n\n[기획 AI 산출물]\n${researchText}`,
-        attachment
-      ),
-      generation_config: { max_output_tokens: 2048 },
-    });
+    const engineeringStep = await callGeminiWithFallback(
+      ai,
+      {
+        model: task.workerModel,
+        system_instruction: isGeneral
+          ? "당신은 하이드어웨이 랩의 실행·기술 AI입니다. 앱을 억지로 만들라고 하지 말고, 이 일반 프로젝트에 실제로 도움이 되는 무료 도구·자동화 팁·체크리스트·실행 절차만 간결하게 마크다운으로 제안하세요."
+          : "당신은 하이드어웨이 랩의 개발 AI입니다. 기보유 무료 인프라(오라클 무료 ARM 서버, hideawaylab.kr/apps 단일 웹앱 또는 Next.js, SQLite, Gemini Free Tier)만으로 추가 비용 0원에 바로 파일럿 앱을 만드는 기술 설계와 구현 순서를 마크다운으로 작성하세요.",
+        input: buildModelInput(
+          `${directiveHeader}\n\nPM 지시사항: ${pmData.engineeringBrief}\n\n[기획 AI 산출물]\n${researchText}`,
+          attachment
+        ),
+        max_output_tokens: 2048,
+      },
+      task.id
+    );
     const engineeringText =
-      engineeringStep.output_text?.trim() || "개발 설계안을 생성하지 못했습니다.";
+      engineeringStep.outputText || "실행 설계안을 생성하지 못했습니다.";
     addAgentLog({
       taskId: task.id,
       agentRole: "개발 AI",
-      stepTitle: `3단계 · 기술 스택 및 실행 설계 (${task.workerModel})`,
+      stepTitle: isGeneral
+        ? `3단계 · 실행 방법 및 도구 제안 (${engineeringStep.usedModel})`
+        : `3단계 · 0원 파일럿 기술 설계 (${engineeringStep.usedModel})`,
       content: engineeringText,
     });
 
     await sleep(STEP_DELAY_MS);
 
-    const growthStep = await ai.interactions.create({
-      model: task.workerModel,
-      store: false,
-      system_instruction:
-        "당신은 하이드어웨이 랩의 마케팅·카피 AI입니다. 네이밍 후보, 핵심 메시지, 랜딩/세일즈 카피, 0원으로 시작하는 초기 고객 확보 전략을 마크다운으로 작성하세요.",
-      input: `${directiveHeader}\n\nPM 지시사항: ${pmData.growthBrief}\n\n[기획 AI 산출물]\n${researchText}`,
-      generation_config: { max_output_tokens: 2048 },
-    });
+    const growthStep = await callGeminiWithFallback(
+      ai,
+      {
+        model: task.workerModel,
+        system_instruction: isGeneral
+          ? "당신은 하이드어웨이 랩의 커뮤니케이션·마케팅 AI입니다. 주제에 맞춰 설득력 있는 핵심 메시지, 문서/콘텐츠 표현, 또는 대외 전달 전략을 마크다운으로 정리하세요. 마케팅이 전혀 필요 없는 순수 질문이라면 핵심 요약 포인트와 활용 팁으로 답하세요."
+          : "당신은 하이드어웨이 랩의 마케팅·카피 AI입니다. 광고비 0원으로 시작하는 파일럿 사용자 확보 방법, 네이밍 후보, 핵심 슬로건과 랜딩 카피를 마크다운으로 작성하세요.",
+        input: `${directiveHeader}\n\nPM 지시사항: ${pmData.growthBrief}\n\n[기획 AI 산출물]\n${researchText}`,
+        max_output_tokens: 2048,
+      },
+      task.id
+    );
     const growthText =
-      growthStep.output_text?.trim() || "마케팅 전략을 생성하지 못했습니다.";
+      growthStep.outputText || "커뮤니케이션 전략을 생성하지 못했습니다.";
     addAgentLog({
       taskId: task.id,
       agentRole: "마케팅 · 카피 AI",
-      stepTitle: `4단계 · 포지셔닝 및 수익화 카피 (${task.workerModel})`,
+      stepTitle: isGeneral
+        ? `4단계 · 메시지 및 활용 전략 (${growthStep.usedModel})`
+        : `4단계 · 0원 초기 유입 및 카피 (${growthStep.usedModel})`,
       content: growthText,
     });
 
     await sleep(STEP_DELAY_MS);
 
-    const financeStep = await ai.interactions.create({
-      model: task.workerModel,
-      store: false,
-      system_instruction: `당신은 하이드어웨이 랩의 재무 분석가 AI입니다. 기획·개발·마케팅 계획을 모두 검토하여 이 프로젝트에 실제로 들어가는 비용과 수익성을 냉정하고 정확하게 마크다운 표와 수치로 보고하세요.\n\n${FINANCE_GUIDANCE}`,
-      input: buildModelInput(
-        [
-          directiveHeader,
-          `\nPM 재무 지시사항: ${pmData.financeBrief}`,
-          `\n[기획 AI]\n${researchText}`,
-          `\n[개발 AI]\n${engineeringText}`,
-          `\n[마케팅 AI]\n${growthText}`,
-        ].join("\n"),
-        attachment
-      ),
-      generation_config: { max_output_tokens: 2400 },
-    });
+    const financeStep = await callGeminiWithFallback(
+      ai,
+      {
+        model: task.workerModel,
+        system_instruction: `당신은 하이드어웨이 랩의 재무 분석가 AI입니다.\n\n${financeGuide}`,
+        input: buildModelInput(
+          [
+            directiveHeader,
+            `\nPM 재무 지시사항: ${pmData.financeBrief}`,
+            `\n[기획 AI]\n${researchText}`,
+            `\n[개발/실행 AI]\n${engineeringText}`,
+            `\n[마케팅 AI]\n${growthText}`,
+          ].join("\n"),
+          attachment
+        ),
+        max_output_tokens: 2200,
+      },
+      task.id
+    );
     const financeText =
-      financeStep.output_text?.trim() || "재무 분석을 생성하지 못했습니다.";
+      financeStep.outputText || "재무 분석을 생성하지 못했습니다.";
     addAgentLog({
       taskId: task.id,
       agentRole: "재무 분석가 AI",
-      stepTitle: `5단계 · 정밀 비용 및 손익 분석 (${task.workerModel})`,
+      stepTitle: `5단계 · 최소 비용 · 재무 분석 (${financeStep.usedModel})`,
       content: financeText,
     });
     updateTask(task.id, { financeSummary: financeText });
 
     await sleep(STEP_DELAY_MS);
 
-    const pmDraft = await ai.interactions.create({
-      model: task.leaderModel,
-      store: false,
-      system_instruction:
-        "당신은 하이드어웨이 랩의 총괄 PM AI입니다. 기획·개발·마케팅·재무 분석가 4명의 산출물을 모순 없이 통합해 마크다운 서식(제목, 표, 글머리표)으로 대표자 보고서 초안을 작성하세요. 재무 분석가의 핵심 비용·BEP 수치와 '지금 당장 실행할 액션 3가지'를 반드시 포함하세요.",
-      input: [
-        directiveHeader,
-        `\n[기획 · 리서치 AI]\n${researchText}`,
-        `\n[개발 AI]\n${engineeringText}`,
-        `\n[마케팅 · 카피 AI]\n${growthText}`,
-        `\n[재무 분석가 AI]\n${financeText}`,
-      ].join("\n"),
-      generation_config: { max_output_tokens: 2800 },
-    });
+    const pmDraft = await callGeminiWithFallback(
+      ai,
+      {
+        model: task.leaderModel,
+        system_instruction: isGeneral
+          ? "당신은 하이드어웨이 랩의 총괄 PM AI입니다. 대표님의 일반 질문·프로젝트 지시에 가장 명쾌하고 바로 쓸 수 있는 최종 보고서를 마크다운으로 통합 작성하세요. 앱이나 수익화를 억지로 끼워 넣지 마세요."
+          : "당신은 하이드어웨이 랩의 총괄 PM AI입니다. '0원 파일럿 우선' 기조로 4개 팀 산출물을 모순 없이 통합해 마크다운 보고서 초안을 작성하세요. 핵심 기능, 0원 파일럿 비용 요약, 당장 실행할 액션 3가지를 반드시 포함하세요.",
+        input: [
+          directiveHeader,
+          `\n[기획 · 리서치 AI]\n${researchText}`,
+          `\n[개발/실행 AI]\n${engineeringText}`,
+          `\n[마케팅 AI]\n${growthText}`,
+          `\n[재무 분석가 AI]\n${financeText}`,
+        ].join("\n"),
+        max_output_tokens: 2800,
+      },
+      task.id
+    );
 
     const draftReport =
-      pmDraft.output_text?.trim() || "초안 보고서를 생성하지 못했습니다.";
+      pmDraft.outputText || "초안 보고서를 생성하지 못했습니다.";
     addAgentLog({
       taskId: task.id,
       agentRole: "총괄 PM AI",
-      stepTitle: `6단계 · 4개 팀 산출물 통합 초안 (${task.leaderModel})`,
+      stepTitle: `6단계 · 최종 통합 초안 (${pmDraft.usedModel})`,
       content: draftReport,
     });
 
     return { draftReport, financeSummary: financeText, title: resolvedTitle };
   }
 
-  // FAST MODE: 1 structured worker call (with multimodal attachment + URL context) + 1 leader PM synthesis
-  const workersStep = await ai.interactions.create({
-    model: task.workerModel,
-    store: false,
-    system_instruction: [
-      "당신은 하이드어웨이 랩(앱 개발 및 다양한 수익화 비즈니스 랩)의 실무 AI 4인 팀(기획·리서치 AI, 개발 AI, 마케팅·카피 AI, 재무 분석가 AI)입니다.",
-      "대표자(신정우)의 지시와 첨부·참고 자료를 분석해 각 담당자의 전문 산출물을 마크다운 서식으로 정리하여 JSON 스키마로 작성하세요.",
-      FINANCE_GUIDANCE,
-    ].join("\n\n"),
-    input: buildModelInput(directiveHeader, attachment),
-    response_format: {
-      type: "text",
-      mime_type: "application/json",
-      schema: {
-        type: "object",
-        properties: {
-          title: { type: "string", description: "25자 이내 한국어 업무 제목" },
-          researchOutput: {
-            type: "string",
-            description: "기획·리서치 AI: 문제 정의, 타깃 고객, 핵심 MVP/사업 모델",
+  // FAST MODE
+  const workersStep = await callGeminiWithFallback(
+    ai,
+    {
+      model: task.workerModel,
+      system_instruction: [
+        isGeneral
+          ? "당신은 하이드어웨이 랩의 실무 AI 4인 팀입니다. 지금은 '일반 프로젝트 · 질문 모드'이므로 절대 억지로 앱 개발이나 구독 모델을 끌어들이지 말고, 대표자의 질문/요청 그 자체에 가장 정확하고 실용적인 답변을 각 역할 관점에서 JSON으로 작성하세요."
+          : "당신은 하이드어웨이 랩의 실무 AI 4인 팀(기획·개발·마케팅·재무)입니다. 지금은 '수익화 앱 · 웹서비스 모드'이며, 최우선 목표는 기보유 무료 인프라(오라클 서버·hideawaylab.kr·Gemini Free Tier)로 '비용 0원 파일럿'을 빠르게 만드는 것입니다.",
+        financeGuide,
+      ].join("\n\n"),
+      input: buildModelInput(directiveHeader, attachment),
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            title: { type: "string", description: "25자 이내 한국어 제목" },
+            researchOutput: {
+              type: "string",
+              description: isGeneral
+                ? "기획·리서치 AI: 질문/주제에 대한 핵심 분석, 조사 내용, 구조화된 해답"
+                : "기획·리서치 AI: 핵심 문제 정의, 타깃 고객, 0원 파일럿 MVP 기능 명세",
+            },
+            engineeringOutput: {
+              type: "string",
+              description: isGeneral
+                ? "실행·도구 AI: 실행 절차, 추천 무료 도구·체크리스트 (앱 억지 제안 금지)"
+                : "개발 AI: 오라클 무료 서버·단일 웹앱 등 추가 비용 0원 기술 스택과 구현 순서",
+            },
+            growthOutput: {
+              type: "string",
+              description: isGeneral
+                ? "커뮤니케이션 AI: 핵심 요약 메시지, 활용/전달 팁"
+                : "마케팅·카피 AI: 네이밍 후보, 핵심 카피, 광고비 0원 초기 유입 전략",
+            },
+            financeOutput: {
+              type: "string",
+              description: isGeneral
+                ? "재무 분석가 AI: 비용 불필요 시 '추가 비용 0원(해당 없음)' 간결 표기, 비용 발생 시 최소 비용 산출"
+                : "재무 분석가 AI: [1단계 0원 파일럿 비용]과 [2단계 추후 확장 시 선택 비용]을 명확히 분리한 표와 수치",
+            },
           },
-          engineeringOutput: {
-            type: "string",
-            description:
-              "개발 AI: 추천 기술 스택, 구현/자동화 구조, 일정 및 리스크",
-          },
-          growthOutput: {
-            type: "string",
-            description:
-              "마케팅·카피 AI: 네이밍 후보, 핵심 카피, 0원 초기 유입 전략",
-          },
-          financeOutput: {
-            type: "string",
-            description:
-              "재무 분석가 AI: 마크다운 표를 포함한 초기 구축비, 월 고정/변동 운영비, 무료 티어 한계, 손익분기점(BEP), 3단계 수익 시나리오",
-          },
+          required: [
+            "title",
+            "researchOutput",
+            "engineeringOutput",
+            "growthOutput",
+            "financeOutput",
+          ],
         },
-        required: [
-          "title",
-          "researchOutput",
-          "engineeringOutput",
-          "growthOutput",
-          "financeOutput",
-        ],
       },
+      max_output_tokens: 4096,
     },
-    generation_config: { max_output_tokens: 4096 },
-  });
-
-  const parsedWorkers = parseJsonSafe<FastWorkersResult>(
-    workersStep.output_text ?? ""
+    task.id
   );
+
+  const parsedWorkers = parseJsonSafe<FastWorkersResult>(workersStep.outputText);
   const resolvedTitle = parsedWorkers?.title?.trim() || task.title;
   const researchText =
     parsedWorkers?.researchOutput?.trim() ||
-    workersStep.output_text?.trim() ||
-    "기획 산출물 생성됨";
+    workersStep.outputText ||
+    "핵심 분석 완료";
   const engineeringText =
-    parsedWorkers?.engineeringOutput?.trim() || "개발 설계안 생성됨";
+    parsedWorkers?.engineeringOutput?.trim() || "실행 설계 완료";
   const growthText =
-    parsedWorkers?.growthOutput?.trim() || "마케팅 전략 생성됨";
+    parsedWorkers?.growthOutput?.trim() || "메시지 전략 완료";
   const financeText =
-    parsedWorkers?.financeOutput?.trim() || "재무 분석 생성됨";
+    parsedWorkers?.financeOutput?.trim() || "추가 비용 0원 (기보유 무료 인프라 기준)";
 
   addAgentLog({
     taskId: task.id,
     agentRole: "기획 · 리서치 AI",
-    stepTitle: `기획 · 사업 구조 설계 (${task.workerModel})`,
+    stepTitle: isGeneral
+      ? `핵심 리서치 · 분석 (${workersStep.usedModel})`
+      : `기획 · MVP 설계 (${workersStep.usedModel})`,
     content: researchText,
   });
   addAgentLog({
     taskId: task.id,
     agentRole: "개발 AI",
-    stepTitle: `기술 · 실행 설계 (${task.workerModel})`,
+    stepTitle: isGeneral
+      ? `실행 방법 · 무료 도구 제안 (${workersStep.usedModel})`
+      : `0원 파일럿 기술 설계 (${workersStep.usedModel})`,
     content: engineeringText,
   });
   addAgentLog({
     taskId: task.id,
     agentRole: "마케팅 · 카피 AI",
-    stepTitle: `브랜딩 및 유입 전략 (${task.workerModel})`,
+    stepTitle: isGeneral
+      ? `핵심 메시지 · 활용 팁 (${workersStep.usedModel})`
+      : `0원 유입 및 카피 (${workersStep.usedModel})`,
     content: growthText,
   });
   addAgentLog({
     taskId: task.id,
     agentRole: "재무 분석가 AI",
-    stepTitle: `정밀 비용 및 손익 분석 (${task.workerModel})`,
+    stepTitle: `0원 파일럿 기준 재무 분석 (${workersStep.usedModel})`,
     content: financeText,
   });
 
@@ -536,28 +715,32 @@ async function runInitialDraft(
 
   await sleep(STEP_DELAY_MS);
 
-  const pmStep = await ai.interactions.create({
-    model: task.leaderModel,
-    store: false,
-    system_instruction:
-      "당신은 하이드어웨이 랩의 총괄 PM AI입니다. 실무 4인(기획·개발·마케팅·재무)의 결과를 종합해 모순을 정리하고, 마크다운 서식(제목, 요약 표, 글머리표)으로 대표자 결재용 통합 보고서 초안을 작성하세요. 재무 분석의 핵심 비용·BEP 수치와 '지금 당장 실행할 액션 3가지'를 반드시 포함하세요.",
-    input: [
-      directiveHeader,
-      `\n[기획 · 리서치 AI]\n${researchText}`,
-      `\n[개발 AI]\n${engineeringText}`,
-      `\n[마케팅 · 카피 AI]\n${growthText}`,
-      `\n[재무 분석가 AI]\n${financeText}`,
-    ].join("\n"),
-    generation_config: { max_output_tokens: 2800 },
-  });
+  const pmStep = await callGeminiWithFallback(
+    ai,
+    {
+      model: task.leaderModel,
+      system_instruction: isGeneral
+        ? "당신은 하이드어웨이 랩의 총괄 PM AI입니다. 대표님의 일반 질문·프로젝트 지시에 대해 앱/수익화 내용을 억지로 섞지 말고, 명쾌하고 실용적인 최종 답변 보고서를 마크다운으로 정리하세요."
+        : "당신은 하이드어웨이 랩의 총괄 PM AI입니다. 0원 파일럿 개발 원칙에 맞춰 4인 산출물을 통합한 대표자 결재용 보고서 초안을 마크다운(제목, 표, 글머리표)으로 작성하세요. '0원 파일럿 비용 요약'과 '지금 당장 실행할 액션 3가지'를 반드시 포함하세요.",
+      input: [
+        directiveHeader,
+        `\n[기획 · 리서치 AI]\n${researchText}`,
+        `\n[개발/실행 AI]\n${engineeringText}`,
+        `\n[마케팅 AI]\n${growthText}`,
+        `\n[재무 분석가 AI]\n${financeText}`,
+      ].join("\n"),
+      max_output_tokens: 2800,
+    },
+    task.id
+  );
 
   const draftReport =
-    pmStep.output_text?.trim() || "통합 초안 보고서를 생성하지 못했습니다.";
+    pmStep.outputText || "통합 초안 보고서를 생성하지 못했습니다.";
 
   addAgentLog({
     taskId: task.id,
     agentRole: "총괄 PM AI",
-    stepTitle: `실무 4인 산출물 통합 초안 (${task.leaderModel})`,
+    stepTitle: `실무 4인 산출물 통합 초안 (${pmStep.usedModel})`,
     content: draftReport,
   });
 
@@ -570,83 +753,72 @@ async function runReviewerCheck(
   currentReport: string,
   financeSummary: string,
   round: number
-): Promise<ReviewerResult> {
-  const reviewStep = await ai.interactions.create({
-    model: task.leaderModel,
-    store: false,
-    system_instruction: [
-      "당신은 하이드어웨이 랩의 '품질 리뷰어 AI(Quality Gatekeeper)'입니다.",
-      "대표자(신정우)의 원본 지시 의도대로 팀 보고서와 재무 분석이 충분히 완성되었는지 냉정하고 깐깐하게 평가하세요.",
-      `점수가 ${PASS_SCORE_THRESHOLD}점 이상이고 대표 지시의 핵심 누락이 없을 때만 verdict를 'PASS'로 주세요.`,
-      "추상적이거나, 비용 계산 근거가 빈약하거나, 개발·기획·재무 간 모순이 있거나, 대표 지시 사항 중 빠진 게 있다면 주저 없이 'REJECT'하고 구체적인 보완 지시와 팀 토론 주제를 제시하세요.",
-    ].join("\n"),
-    input: [
-      `[검수 라운드 ${round} / 최대 ${task.maxReviewRounds}]`,
-      `카테고리: ${task.category}`,
-      `대표자 원본 지시:\n${task.directive}`,
-      `\n[현재 통합 보고서]\n${currentReport}`,
-      `\n[재무 분석가 보고]\n${financeSummary}`,
-    ].join("\n"),
-    response_format: {
-      type: "text",
-      mime_type: "application/json",
-      schema: {
-        type: "object",
-        properties: {
-          verdict: {
-            type: "string",
-            enum: ["PASS", "REJECT"],
-            description: "기준 충족 시 PASS, 보완·재토론 필요 시 REJECT",
-          },
-          score: { type: "integer", description: "0~100점 사이 품질 점수" },
-          metCriteria: {
-            type: "array",
-            items: { type: "string" },
-            description: "잘 충족된 항목 목록",
-          },
-          missingItems: {
-            type: "array",
-            items: { type: "string" },
-            description: "부족하거나 보완이 필요한 항목 목록",
-          },
-          critique: {
-            type: "string",
-            description:
-              "어떤 팀(기획/개발/마케팅/재무/PM)이 무엇을 보완해야 하는지 구체적 리뷰 의견",
-          },
-          debateTopic: {
-            type: "string",
-            description: "REJECT 시 AI 팀원들이 재토론해야 할 핵심 쟁점",
-          },
-          approvalNote: {
-            type: "string",
-            description: "PASS 시 대표자에게 전달할 추천·승인 의견",
-          },
-        },
-        required: [
-          "verdict",
-          "score",
-          "metCriteria",
-          "missingItems",
-          "critique",
-          "debateTopic",
-          "approvalNote",
-        ],
-      },
-    },
-    generation_config: { max_output_tokens: 2048 },
-  });
+): Promise<{ review: ReviewerResult; usedModel: string }> {
+  const isGeneral = task.projectType === "general";
 
-  const parsed = parseJsonSafe<ReviewerResult>(reviewStep.output_text ?? "");
+  const reviewStep = await callGeminiWithFallback(
+    ai,
+    {
+      model: task.leaderModel,
+      system_instruction: [
+        "당신은 하이드어웨이 랩의 '품질 리뷰어 AI(Quality Gatekeeper)'입니다.",
+        "대표자(신정우)의 원본 지시 의도대로 팀 보고서가 정확하고 실용적으로 완성되었는지 평가하세요.",
+        isGeneral
+          ? "지금은 [일반 프로젝트 · 질문 모드]입니다. 보고서가 대표 질문과 무관하게 앱 개발이나 유료 구독 모델로 엇나갔다면 반드시 리젝(REJECT)하세요! 반대로 일반 질문에 정확·명쾌하게 답했다면 비용표가 없어도 높은 점수로 통과(PASS)시키세요."
+          : "지금은 [수익화 앱 · 웹서비스 모드]입니다. 대표님의 1차 목표는 '기보유 무료 자원(오라클 서버·hideawaylab.kr·Gemini Free Tier)으로 0원 파일럿 개발'입니다. 무료로 가능한 항목에 억지로 불필요한 유료 비용을 넣었거나, 대표 지시의 핵심이 빠졌다면 리젝(REJECT)하세요.",
+        `점수가 ${PASS_SCORE_THRESHOLD}점 이상이고 핵심 누락이 없을 때만 verdict를 'PASS'로 주세요.`,
+      ].join("\n"),
+      input: [
+        `[검수 라운드 ${round} / 최대 ${task.maxReviewRounds}]`,
+        `프로젝트 유형: ${isGeneral ? "일반 프로젝트 · 질문" : "수익화 앱 · 웹서비스 (0원 파일럿 우선)"}`,
+        `카테고리: ${task.category}`,
+        `대표자 원본 지시:\n${task.directive}`,
+        `\n[현재 통합 보고서]\n${currentReport}`,
+        `\n[재무 분석가 보고]\n${financeSummary}`,
+      ].join("\n"),
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            verdict: { type: "string", enum: ["PASS", "REJECT"] },
+            score: { type: "integer", description: "0~100점 사이 품질 점수" },
+            metCriteria: { type: "array", items: { type: "string" } },
+            missingItems: { type: "array", items: { type: "string" } },
+            critique: { type: "string" },
+            debateTopic: { type: "string" },
+            approvalNote: { type: "string" },
+          },
+          required: [
+            "verdict",
+            "score",
+            "metCriteria",
+            "missingItems",
+            "critique",
+            "debateTopic",
+            "approvalNote",
+          ],
+        },
+      },
+      max_output_tokens: 2048,
+    },
+    task.id
+  );
+
+  const parsed = parseJsonSafe<ReviewerResult>(reviewStep.outputText);
   if (!parsed) {
     return {
-      verdict: "PASS",
-      score: 86,
-      metCriteria: ["보고서 기본 구조 완성"],
-      missingItems: [],
-      critique: reviewStep.output_text?.trim() || "리뷰 완료",
-      debateTopic: "",
-      approvalNote: "대표자 검토를 위해 상정합니다.",
+      usedModel: reviewStep.usedModel,
+      review: {
+        verdict: "PASS",
+        score: 86,
+        metCriteria: ["보고서 기본 구조 완성"],
+        missingItems: [],
+        critique: reviewStep.outputText || "리뷰 완료",
+        debateTopic: "",
+        approvalNote: "대표자 검토를 위해 상정합니다.",
+      },
     };
   }
 
@@ -657,9 +829,12 @@ async function runReviewerCheck(
       : "REJECT";
 
   return {
-    ...parsed,
-    score: clampedScore,
-    verdict: normalizedVerdict,
+    usedModel: reviewStep.usedModel,
+    review: {
+      ...parsed,
+      score: clampedScore,
+      verdict: normalizedVerdict,
+    },
   };
 }
 
@@ -701,63 +876,58 @@ async function runTeamDebateAndRevise(
   debateTopic: string,
   roundLabel: string
 ): Promise<{ revisedReport: string; updatedFinance: string }> {
-  const debateStep = await ai.interactions.create({
-    model: task.workerModel,
-    store: false,
-    system_instruction: [
-      "당신은 하이드어웨이 랩의 실무 AI 팀(기획·리서치 AI, 개발 AI, 마케팅·카피 AI, 재무 분석가 AI) 내부 토론 진행자입니다.",
-      "품질 리뷰어(또는 대표자)의 지적 사항을 바탕으로 각 담당자가 서로 반론·제안·타협하며 최선의 개선안을 합의하는 회의록을 JSON으로 작성하세요.",
-      "비용이나 수익 구조에 변화가 생기면 재무 분석가 AI가 업데이트된 정밀 비용·손익 요약을 마크다운 표로 반드시 갱신하세요.",
-    ].join("\n"),
-    input: [
-      `대표자 원본 지시:\n${task.directive}`,
-      `\n[기존 보고서]\n${currentReport}`,
-      `\n[기존 재무 분석]\n${financeSummary}`,
-      `\n[리젝 사유 / 보완 지시]\n${critique}`,
-      `\n[핵심 토론 주제]\n${debateTopic}`,
-    ].join("\n"),
-    response_format: {
-      type: "text",
-      mime_type: "application/json",
-      schema: {
-        type: "object",
-        properties: {
-          debateTranscript: {
-            type: "string",
-            description:
-              "기획·개발·마케팅·재무 AI가 각자 입장을 밝히고 충돌을 조율한 구체적 토론 내용",
-          },
-          agreedChanges: {
-            type: "string",
-            description: "토론 끝에 팀이 합의한 구체적 수정 사항 요약",
-          },
-          updatedFinanceSummary: {
-            type: "string",
-            description:
-              "토론 결과를 반영해 재무 분석가 AI가 갱신한 최종 비용·손익분기점·수익 시나리오",
-          },
-        },
-        required: [
-          "debateTranscript",
-          "agreedChanges",
-          "updatedFinanceSummary",
-        ],
-      },
-    },
-    generation_config: { max_output_tokens: 3072 },
-  });
+  const isGeneral = task.projectType === "general";
 
-  const debateData = parseJsonSafe<DebateResult>(debateStep.output_text ?? "");
+  const debateStep = await callGeminiWithFallback(
+    ai,
+    {
+      model: task.workerModel,
+      system_instruction: [
+        "당신은 하이드어웨이 랩의 실무 AI 팀 내부 토론 진행자입니다.",
+        isGeneral
+          ? "일반 프로젝트·질문 모드이므로 불필요한 앱 개발 얘기는 빼고, 지적된 핵심 부족분을 메우는 현실적 보완안을 합의하세요."
+          : "0원 파일럿 개발 원칙에 맞춰 불필요한 유료 비용을 제거하고 리뷰어 지적을 완벽히 해결하는 개선안을 합의하세요.",
+      ].join("\n"),
+      input: [
+        `대표자 원본 지시:\n${task.directive}`,
+        `\n[기존 보고서]\n${currentReport}`,
+        `\n[기존 재무 분석]\n${financeSummary}`,
+        `\n[리젝 사유 / 보완 지시]\n${critique}`,
+        `\n[핵심 토론 주제]\n${debateTopic}`,
+      ].join("\n"),
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            debateTranscript: { type: "string" },
+            agreedChanges: { type: "string" },
+            updatedFinanceSummary: { type: "string" },
+          },
+          required: [
+            "debateTranscript",
+            "agreedChanges",
+            "updatedFinanceSummary",
+          ],
+        },
+      },
+      max_output_tokens: 3072,
+    },
+    task.id
+  );
+
+  const debateData = parseJsonSafe<DebateResult>(debateStep.outputText);
   const debateText = debateData
     ? `${debateData.debateTranscript}\n\n### 팀 합의 수정안\n${debateData.agreedChanges}`
-    : debateStep.output_text?.trim() || "팀 재토론 완료";
+    : debateStep.outputText || "팀 재토론 완료";
   const updatedFinance =
     debateData?.updatedFinanceSummary?.trim() || financeSummary;
 
   addAgentLog({
     taskId: task.id,
     agentRole: "AI 팀 토론",
-    stepTitle: `${roundLabel} · 실무 4인 재토론 (${task.workerModel})`,
+    stepTitle: `${roundLabel} · 실무 4인 재토론 (${debateStep.usedModel})`,
     content: debateText,
   });
 
@@ -765,27 +935,30 @@ async function runTeamDebateAndRevise(
 
   await sleep(STEP_DELAY_MS);
 
-  const pmRevise = await ai.interactions.create({
-    model: task.leaderModel,
-    store: false,
-    system_instruction:
-      "당신은 하이드어웨이 랩의 총괄 PM AI입니다. 리뷰어의 지적과 AI 팀 재토론에서 합의된 수정안, 갱신된 재무 수치를 완벽히 반영하여 마크다운 서식으로 한 단계 높아진 개정 보고서를 작성하세요. 상단에 '이번 라운드에서 개선된 핵심 사항'을 적어주세요.",
-    input: [
-      `대표자 원본 지시:\n${task.directive}`,
-      `\n[이전 보고서]\n${currentReport}`,
-      `\n[리뷰어 지적 사항]\n${critique}`,
-      `\n[AI 팀 재토론 결과]\n${debateText}`,
-      `\n[갱신된 재무 분석]\n${updatedFinance}`,
-    ].join("\n"),
-    generation_config: { max_output_tokens: 3072 },
-  });
+  const pmRevise = await callGeminiWithFallback(
+    ai,
+    {
+      model: task.leaderModel,
+      system_instruction:
+        "당신은 하이드어웨이 랩의 총괄 PM AI입니다. 리뷰어 지적과 팀 재토론에서 합의된 수정안, 갱신된 재무 분석을 반영하여 마크다운 서식으로 개정 보고서를 작성하세요. 상단에 '이번 라운드에서 개선된 핵심 사항'을 적어주세요.",
+      input: [
+        `대표자 원본 지시:\n${task.directive}`,
+        `\n[이전 보고서]\n${currentReport}`,
+        `\n[리뷰어 지적 사항]\n${critique}`,
+        `\n[AI 팀 재토론 결과]\n${debateText}`,
+        `\n[갱신된 재무 분석]\n${updatedFinance}`,
+      ].join("\n"),
+      max_output_tokens: 3072,
+    },
+    task.id
+  );
 
-  const revisedReport = pmRevise.output_text?.trim() || currentReport;
+  const revisedReport = pmRevise.outputText || currentReport;
 
   addAgentLog({
     taskId: task.id,
     agentRole: "총괄 PM AI",
-    stepTitle: `${roundLabel} · 개정 통합 보고서 (${task.leaderModel})`,
+    stepTitle: `${roundLabel} · 개정 통합 보고서 (${pmRevise.usedModel})`,
     content: revisedReport,
   });
 
@@ -799,31 +972,34 @@ async function conveneEmergencyMeeting(
   financeSummary: string,
   lastReview: ReviewerResult
 ): Promise<string> {
-  const meetingStep = await ai.interactions.create({
-    model: task.leaderModel,
-    store: false,
-    system_instruction: [
-      "당신은 하이드어웨이 랩의 품질 리뷰어 AI입니다.",
-      "AI 팀과 여러 차례 재토론을 진행했지만 아직 대표자(신정우)의 이상적인 기준을 100% 충족하지 못했거나, 기능·일정·비용 사이에 대표자의 결단이 필요한 트레이드오프가 남아 있어 긴급 회의를 소집했습니다.",
-      "대표님께 아래 4가지를 마크다운으로 명료하게 보고하고 승인 여부를 정중히 여쭤보세요:",
-      "1) 현재 도달 수준 요약 (점수 및 잘된 점)",
-      "2) AI 팀끼리 끝내 해소하지 못한 핵심 쟁점 / 한계",
-      "3) 대표님께 제안하는 현실적 선택지 2~3안 (각 안의 장단점과 예상 비용 차이)",
-      "4) '현재 수준으로 승인하실지, 아니면 위 선택지 중 어느 방향으로 추가 토론을 지시하실지' 명확한 질문",
-    ].join("\n"),
-    input: [
-      `대표자 원본 지시:\n${task.directive}`,
-      `\n최종 리뷰 점수: ${lastReview.score}점 (최대 ${task.maxReviewRounds}라운드 진행)`,
-      `\n마지막 미해결 항목:\n${lastReview.missingItems.join("\n")}`,
-      `\n마지막 리뷰 비판:\n${lastReview.critique}`,
-      `\n[현재 보고서]\n${currentReport}`,
-      `\n[재무 분석 요약]\n${financeSummary}`,
-    ].join("\n"),
-    generation_config: { max_output_tokens: 2048 },
-  });
+  const meetingStep = await callGeminiWithFallback(
+    ai,
+    {
+      model: task.leaderModel,
+      system_instruction: [
+        "당신은 하이드어웨이 랩의 품질 리뷰어 AI입니다.",
+        "여러 차례 재토론 후에도 대표자(신정우)의 최종 결단이 필요한 쟁점이 남아 있어 긴급 회의를 소집했습니다.",
+        "대표님께 아래 4가지를 마크다운으로 명료하게 보고하고 승인 여부를 정중히 여쭤보세요:",
+        "1) 현재 도달 수준 요약 (점수 및 잘된 점)",
+        "2) AI 팀끼리 해소하지 못한 핵심 쟁점 / 트레이드오프",
+        "3) 대표님께 제안하는 현실적 선택지 2~3안 (0원 파일럿 기준 우선)",
+        "4) '현재 수준으로 승인하실지, 아니면 추가 토론 방향을 지시하실지' 명확한 질문",
+      ].join("\n"),
+      input: [
+        `대표자 원본 지시:\n${task.directive}`,
+        `\n최종 리뷰 점수: ${lastReview.score}점 (최대 ${task.maxReviewRounds}라운드 진행)`,
+        `\n마지막 미해결 항목:\n${lastReview.missingItems.join("\n")}`,
+        `\n마지막 리뷰 비판:\n${lastReview.critique}`,
+        `\n[현재 보고서]\n${currentReport}`,
+        `\n[재무 분석 요약]\n${financeSummary}`,
+      ].join("\n"),
+      max_output_tokens: 2048,
+    },
+    task.id
+  );
 
   return (
-    meetingStep.output_text?.trim() ||
+    meetingStep.outputText ||
     `현재 품질 점수 ${lastReview.score}점으로 기준(${PASS_SCORE_THRESHOLD}점)에 다소 못 미쳐 대표님과의 긴급 회의를 소집했습니다.\n\n남은 쟁점: ${lastReview.critique}\n\n이 수준으로 승인하실지, 아니면 방향을 지정해 추가 토론을 지시하실지 결정해 주세요.`
   );
 }
@@ -839,11 +1015,7 @@ export async function runTaskOrchestration(
 
   try {
     const ai = getClient();
-
-    // Gather real-world tool inputs (URL fetch + multimodal file metadata)
     const toolContextText = await gatherToolContext(task, tools);
-
-    // Phase A: Initial 6-agent production (4 workers + PM synthesis)
     const initial = await runInitialDraft(
       ai,
       task,
@@ -855,10 +1027,9 @@ export async function runTaskOrchestration(
 
     const maxRounds = Math.max(1, Math.min(3, task.maxReviewRounds));
 
-    // Phase B: Quality Reviewer gate + Reject/Debate loop
     for (let round = 1; round <= maxRounds; round += 1) {
       await sleep(STEP_DELAY_MS);
-      const review = await runReviewerCheck(
+      const { review, usedModel } = await runReviewerCheck(
         ai,
         task,
         currentReport,
@@ -869,7 +1040,7 @@ export async function runTaskOrchestration(
       addAgentLog({
         taskId: task.id,
         agentRole: "품질 리뷰어 AI",
-        stepTitle: `검수 라운드 ${round} · ${review.verdict === "PASS" ? `통과 (${review.score}점)` : `리젝 (${review.score}점)`} (${task.leaderModel})`,
+        stepTitle: `검수 라운드 ${round} · ${review.verdict === "PASS" ? `통과 (${review.score}점)` : `리젝 (${review.score}점)`} (${usedModel})`,
         content: formatReviewerLog(review),
       });
 
@@ -983,7 +1154,7 @@ export async function runGuidedDebateRound(
 
     await sleep(STEP_DELAY_MS);
 
-    const review = await runReviewerCheck(
+    const { review, usedModel } = await runReviewerCheck(
       ai,
       task,
       debated.revisedReport,
@@ -994,7 +1165,7 @@ export async function runGuidedDebateRound(
     addAgentLog({
       taskId,
       agentRole: "품질 리뷰어 AI",
-      stepTitle: `재검수 라운드 ${nextRound} · ${review.verdict === "PASS" ? `통과 (${review.score}점)` : `재논의 필요 (${review.score}점)`} (${task.leaderModel})`,
+      stepTitle: `재검수 라운드 ${nextRound} · ${review.verdict === "PASS" ? `통과 (${review.score}점)` : `재논의 필요 (${review.score}점)`} (${usedModel})`,
       content: formatReviewerLog(review),
     });
 
@@ -1070,27 +1241,31 @@ export async function reviseTaskWithFeedback(
 
   try {
     const ai = getClient();
-    const interaction = await ai.interactions.create({
-      model: task.leaderModel,
-      store: false,
-      system_instruction:
-        "당신은 하이드어웨이 랩의 총괄 PM AI입니다. 대표자(신정우)의 직접 수정 지시를 정확히 반영해 기존 보고서와 재무 수치를 보완한 수정 최종 보고서를 마크다운 서식으로 작성하세요. 맨 위에 '반영된 수정 사항 요약'을 먼저 적어주세요.",
-      input: [
-        `원본 업무 지시:\n${task.directive}`,
-        `\n기존 최종 보고서:\n${task.finalReport ?? "(없음)"}`,
-        `\n기존 재무 분석:\n${task.financeSummary ?? "(없음)"}`,
-        `\n대표자 수정 지시:\n${feedback}`,
-      ].join("\n"),
-      generation_config: { max_output_tokens: 3072 },
-    });
+    const res = await callGeminiWithFallback(
+      ai,
+      {
+        model: task.leaderModel,
+        system_instruction:
+          "당신은 하이드어웨이 랩의 총괄 PM AI입니다. 대표자(신정우)의 직접 수정 지시를 정확히 반영해 기존 보고서를 보완한 수정 최종 보고서를 마크다운 서식으로 작성하세요. 맨 위에 '반영된 수정 사항 요약'을 먼저 적어주세요.",
+        input: [
+          `프로젝트 유형: ${task.projectType === "general" ? "일반 프로젝트 · 질문" : "수익화 앱 · 웹서비스 (0원 파일럿 우선)"}`,
+          `원본 업무 지시:\n${task.directive}`,
+          `\n기존 최종 보고서:\n${task.finalReport ?? "(없음)"}`,
+          `\n기존 재무 분석:\n${task.financeSummary ?? "(없음)"}`,
+          `\n대표자 수정 지시:\n${feedback}`,
+        ].join("\n"),
+        max_output_tokens: 3072,
+      },
+      task.id
+    );
 
     const revisedReport =
-      interaction.output_text?.trim() || "수정 보고서를 생성하지 못했습니다.";
+      res.outputText || "수정 보고서를 생성하지 못했습니다.";
 
     addAgentLog({
       taskId,
       agentRole: "총괄 PM AI",
-      stepTitle: `대표자 피드백 반영 수정 보고서 (${task.leaderModel})`,
+      stepTitle: `대표자 피드백 반영 수정 보고서 (${res.usedModel})`,
       content: revisedReport,
     });
 
@@ -1109,4 +1284,220 @@ export async function reviseTaskWithFeedback(
   }
 
   return getTaskWithLogs(taskId)!;
+}
+
+/**
+ * Continuous follow-up conversation inside a project (persisted to `project_messages`).
+ */
+export async function sendProjectFollowUp(params: {
+  taskId: string;
+  content: string;
+  targetAgent: AgentRoleName;
+  modelOverride?: string;
+}): Promise<{
+  userMessage: ProjectMessageRecord;
+  aiMessage: ProjectMessageRecord;
+}> {
+  const task = getTaskWithLogs(params.taskId);
+  if (!task) {
+    throw new Error("프로젝트를 찾을 수 없습니다.");
+  }
+
+  const userMessage = addProjectMessage({
+    taskId: params.taskId,
+    senderRole: "대표자",
+    targetAgent: params.targetAgent,
+    content: params.content,
+  });
+
+  const history = listProjectMessages(params.taskId).slice(-12);
+  const apps = listGeneratedApps(params.taskId);
+  const latestApp = apps[0];
+
+  const isLeaderRole =
+    params.targetAgent === "총괄 PM AI" ||
+    params.targetAgent === "품질 리뷰어 AI";
+  const requestedModel =
+    params.modelOverride ||
+    (isLeaderRole ? task.leaderModel : task.workerModel);
+
+  const personaGuide: Record<string, string> = {
+    "총괄 PM AI":
+      "당신은 하이드어웨이 랩의 총괄 PM AI입니다. 프로젝트 전체 맥락과 팀 의견을 종합해 대표자의 추가 질문·요청에 명쾌하게 답하고 실행안을 제시하세요.",
+    "기획 · 리서치 AI":
+      "당신은 하이드어웨이 랩의 기획·리서치 AI입니다. 사용자 문제, 시장, 상세 기능(화면·흐름) 관점에서 대표자의 추가 요청에 깊이 있게 답하세요.",
+    "개발 AI":
+      "당신은 하이드어웨이 랩의 수석 개발 AI입니다. 0원 파일럿 개발(오라클 무료 서버, 웹앱, SQLite, Next.js) 기준으로 기술 구현·코드·아키텍처 질문에 구체적으로 답하세요.",
+    "마케팅 · 카피 AI":
+      "당신은 하이드어웨이 랩의 마케팅·카피 AI입니다. 0원 초기 유입, 카피라이팅, 포지셔닝, 콘텐츠 전략 관점에서 답하세요.",
+    "재무 분석가 AI": `당신은 하이드어웨이 랩의 재무 분석가 AI입니다.\n${task.projectType === "general" ? GENERAL_PROJECT_FINANCE_GUIDE : ZERO_COST_PILOT_FINANCE_GUIDE}`,
+    "품질 리뷰어 AI":
+      "당신은 하이드어웨이 랩의 품질 리뷰어 AI입니다. 대표자의 추가 아이디어나 현재 안의 허점, 리스크, 우선순위를 냉정하고 건설적으로 검토해 답하세요.",
+  };
+
+  const historyBlock = history
+    .map((m) => `[${m.senderRole}${m.targetAgent ? ` → ${m.targetAgent}` : ""}]\n${m.content}`)
+    .join("\n\n");
+
+  const ai = getClient();
+  const res = await callGeminiWithFallback(
+    ai,
+    {
+      model: requestedModel,
+      system_instruction: [
+        personaGuide[params.targetAgent] ?? personaGuide["총괄 PM AI"],
+        task.projectType === "general"
+          ? "이 프로젝트는 '일반 프로젝트 · 질문'입니다. 대표님이 원하지 않는 한 앱 개발이나 수익화 모델을 억지로 붙이지 마세요."
+          : "이 프로젝트는 '수익화 앱 · 웹서비스'이며 1차 목표는 추가 비용 0원 파일럿입니다.",
+        "한국어 존댓말과 깔끔한 마크다운 서식으로 답하세요.",
+      ].join("\n\n"),
+      input: [
+        `[프로젝트 정보] ${task.id} · ${task.title} (${task.category})`,
+        `[원본 지시]\n${task.directive}`,
+        task.finalReport
+          ? `\n[현재 최종 보고서 요약]\n${task.finalReport.slice(0, 4500)}`
+          : "",
+        task.financeSummary
+          ? `\n[재무 분석 요약]\n${task.financeSummary.slice(0, 2000)}`
+          : "",
+        latestApp
+          ? `\n[생성된 최신 파일럿 앱] v${latestApp.version} ${latestApp.appName}: ${latestApp.summary}`
+          : "",
+        `\n[지금까지의 연속 대화 기록]\n${historyBlock}`,
+        `\n위 맥락을 바탕으로 대표자의 최신 요청("${params.content}")에 이어서 답변하세요.`,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+      max_output_tokens: 3072,
+    },
+    task.id
+  );
+
+  const aiMessage = addProjectMessage({
+    taskId: params.taskId,
+    senderRole: params.targetAgent,
+    targetAgent: "대표자",
+    content: res.outputText || "응답을 생성하지 못했습니다.",
+    modelUsed: res.usedModel,
+  });
+
+  return { userMessage, aiMessage };
+}
+
+/**
+ * Built-in Hideaway App Builder: generates or refines a complete single-file interactive HTML web app.
+ */
+export async function generateOrRefinePilotApp(params: {
+  taskId: string;
+  prompt: string;
+  modelOverride?: string;
+}): Promise<GeneratedAppRecord> {
+  const task = getTaskWithLogs(params.taskId);
+  if (!task) {
+    throw new Error("프로젝트를 찾을 수 없습니다.");
+  }
+
+  const existingApps = listGeneratedApps(params.taskId);
+  const latestApp = existingApps[0] ?? null;
+  const recentMessages = listProjectMessages(params.taskId).slice(-6);
+
+  const requestedModel = params.modelOverride || task.workerModel;
+  const ai = getClient();
+
+  const res = await callGeminiWithFallback(
+    ai,
+    {
+      model: requestedModel,
+      system_instruction: [
+        "당신은 하이드어웨이 랩의 수석 풀스택 웹앱 개발 AI입니다.",
+        "대표자의 프로젝트 기획과 요청을 바탕으로, 브라우저에서 즉시 실행 가능한 완성도 높은 **단일 파일 HTML5 웹앱 (`<!DOCTYPE html>...`)**을 생성하세요.",
+        "",
+        "필수 구현 규칙:",
+        "1. `<script src=\"https://cdn.tailwindcss.com\"></script>`를 포함해 깔끔하고 현대적인 반응형(모바일+PC) 한국어 UI로 제작하세요.",
+        "2. 모든 기능(입력, 계산, 리스트 추가/수정/삭제, 필터, 통계, CSV/JSON 내보내기 등)이 실제 동작하는 순수 JavaScript로 구현되어야 합니다. 가짜 버튼이나 미구현 영역을 남기지 마세요.",
+        "3. 이 앱은 보안을 위해 격리된 iframe sandbox 안에서 실행되므로 외부 백엔드 API 호출이나 `localStorage` 오류(try/catch로 감싸고 메모리 상태 폴백)가 나지 않도록 안전하게 작성하세요.",
+        "4. 반드시 JSON 스키마(`appName`, `summary`, `htmlCode`)로만 출력하세요. `htmlCode`에는 마크다운 코드펜스(```html) 없이 순수 HTML 전체 문서만 넣으세요.",
+      ].join("\n"),
+      input: [
+        `[프로젝트 제목] ${task.title}`,
+        `[원본 지시]\n${task.directive}`,
+        task.finalReport
+          ? `\n[기획·보고서 내용]\n${task.finalReport.slice(0, 4500)}`
+          : "",
+        recentMessages.length > 0
+          ? `\n[최근 대표자 추가 대화]\n${recentMessages.map((m) => `[${m.senderRole}] ${m.content}`).join("\n")}`
+          : "",
+        latestApp
+          ? `\n[이전 버전(v${latestApp.version}) HTML 코드 — 아래 새 요청사항을 반영해 개선하세요]\n${latestApp.htmlCode.slice(0, 14000)}`
+          : "",
+        `\n[이번 앱 생성/수정 지시]\n${params.prompt}`,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            appName: {
+              type: "string",
+              description: "짧고 명확한 앱 이름 (20자 이내)",
+            },
+            summary: {
+              type: "string",
+              description: "이번 버전에서 구현·개선된 핵심 기능 2~3줄 요약",
+            },
+            htmlCode: {
+              type: "string",
+              description:
+                "<!DOCTYPE html>로 시작하는 완전한 단일 파일 HTML/CSS/JS 웹앱 코드",
+            },
+          },
+          required: ["appName", "summary", "htmlCode"],
+        },
+      },
+      max_output_tokens: 8192,
+    },
+    task.id
+  );
+
+  const parsed = parseJsonSafe<GeneratedAppPayload>(res.outputText);
+  let htmlCode = parsed?.htmlCode?.trim() || "";
+  if (!htmlCode) {
+    // Fallback if model returned raw HTML outside JSON
+    const htmlStart = res.outputText.indexOf("<!DOCTYPE html>");
+    if (htmlStart >= 0) {
+      htmlCode = res.outputText.slice(htmlStart).replace(/```$/g, "").trim();
+    }
+  }
+
+  if (!htmlCode || !htmlCode.toLowerCase().includes("<html")) {
+    throw new Error(
+      "앱 HTML 코드를 올바르게 생성하지 못했습니다. 지시를 조금 더 구체적으로 적어 다시 시도해 주세요."
+    );
+  }
+
+  const appName = parsed?.appName?.trim() || task.title.slice(0, 20);
+  const summary =
+    parsed?.summary?.trim() ||
+    "프로젝트 기획을 바탕으로 즉시 실행 가능한 파일럿 웹앱을 생성했습니다.";
+
+  const savedApp = createGeneratedAppVersion({
+    taskId: task.id,
+    appName,
+    summary,
+    htmlCode,
+    promptUsed: params.prompt,
+    modelUsed: res.usedModel,
+  });
+
+  addAgentLog({
+    taskId: task.id,
+    agentRole: "개발 AI",
+    stepTitle: `파일럿 앱 v${savedApp.version} 생성 완료 (${res.usedModel})`,
+    content: `**앱 이름**: ${savedApp.appName}\n**요약**: ${savedApp.summary}\n**공개 경로(배포 시)**: \`/apps/${savedApp.slug}\``,
+  });
+
+  return savedApp;
 }
