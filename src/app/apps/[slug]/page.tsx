@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { getPublishedAppBySlug } from "@/lib/db";
+import { prepareSandboxedAppHtml } from "@/lib/app-html";
 import { siteConfig } from "@/config/site";
 
 export const dynamic = "force-dynamic";
@@ -46,7 +47,7 @@ export default async function PublicPilotAppPage({
       {/* Isolated sandbox without allow-same-origin so generated JS cannot access host cookies or APIs */}
       <iframe
         title={app.appName}
-        srcDoc={app.htmlCode}
+        srcDoc={prepareSandboxedAppHtml(app.htmlCode)}
         sandbox="allow-scripts allow-forms allow-downloads allow-popups"
         className="h-full w-full flex-1 border-0 bg-white"
       />

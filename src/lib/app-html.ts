@@ -55,11 +55,55 @@ const SAFE_STORAGE_SHIM = `<script>
 </script>`;
 
 /**
+ * Detects and repairs HTML that was accidentally saved as a raw JSON-escaped string
+ * (containing literal `\n` and `\"` sequences instead of real newlines and quotes).
+ */
+export function repairCorruptedHtml(html: string): string {
+  const trimmed = html.trim();
+  if (!trimmed) return trimmed;
+
+  const escapedNewlineCount = (trimmed.match(/\\n/g) ?? []).length;
+  const escapedQuoteCount = (trimmed.match(/\\"/g) ?? []).length;
+
+  // Heuristic: broken JSON-escaped HTML has many literal \n and \" right inside tags/markup.
+  const looksJsonEscaped =
+    escapedNewlineCount >= 5 &&
+    (escapedQuoteCount >= 3 || /\\n\s*</.test(trimmed));
+
+  if (!looksJsonEscaped) {
+    return trimmed;
+  }
+
+  // Strip trailing broken JSON suffix like `"}` if present after </html> or end of string.
+  let fixed = trimmed
+    .replace(/\\r\\n/g, "\n")
+    .replace(/\\n/g, "\n")
+    .replace(/\\t/g, "\t")
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, "\\");
+
+  const closeIdx = fixed.search(/<\/html>/i);
+  if (closeIdx >= 0) {
+    fixed = fixed.slice(0, closeIdx + "</html>".length).trim();
+  } else {
+    fixed = fixed.replace(/"\s*\}\s*$/, "").trim();
+  }
+
+  return fixed;
+}
+
+export function isBrokenOrTruncatedHtml(html: string): boolean {
+  const repaired = repairCorruptedHtml(html);
+  const lower = repaired.toLowerCase();
+  return !lower.includes("<html") || !lower.includes("</html>");
+}
+
+/**
  * Extracts raw HTML from LLM output (supports optional APP_NAME/APP_SUMMARY comments
  * and strips markdown code fences or accidental JSON string escaping).
  */
 export function extractGeneratedHtml(rawOutput: string): ParsedGeneratedHtml {
-  let text = rawOutput.trim();
+  let text = repairCorruptedHtml(rawOutput.trim());
 
   // Strip surrounding markdown code fences if present.
   const fenced = text.match(/```(?:html)?\s*([\s\S]*?)```/i);
@@ -67,20 +111,17 @@ export function extractGeneratedHtml(rawOutput: string): ParsedGeneratedHtml {
     text = fenced[1].trim();
   }
 
-  // Extract optional metadata comments placed before or inside the document.
   const nameMatch = rawOutput.match(/<!--\s*APP_NAME\s*:\s*([^-\n>]+?)\s*-->/i);
   const summaryMatch = rawOutput.match(
     /<!--\s*APP_SUMMARY\s*:\s*([\s\S]*?)\s*-->/i
   );
 
-  // Locate the HTML document start.
   const doctypeIdx = text.search(/<!doctype\s+html>/i);
   const htmlTagIdx = text.search(/<html[\s>]/i);
   const startIdx = doctypeIdx >= 0 ? doctypeIdx : htmlTagIdx;
 
   let htmlCode = startIdx >= 0 ? text.slice(startIdx).trim() : "";
 
-  // Trim anything after closing </html>
   const closeHtmlIdx = htmlCode.search(/<\/html>/i);
   if (closeHtmlIdx >= 0) {
     htmlCode = htmlCode.slice(0, closeHtmlIdx + "</html>".length).trim();
@@ -89,7 +130,7 @@ export function extractGeneratedHtml(rawOutput: string): ParsedGeneratedHtml {
   return {
     appName: nameMatch?.[1]?.trim() || null,
     summary: summaryMatch?.[1]?.trim() || null,
-    htmlCode,
+    htmlCode: repairCorruptedHtml(htmlCode),
   };
 }
 
@@ -99,9 +140,13 @@ export function extractGeneratedHtml(rawOutput: string): ParsedGeneratedHtml {
  * accesses inside `<script>` blocks to our safe fallback shim.
  */
 export function prepareSandboxedAppHtml(rawHtml: string): string {
-  let html = rawHtml.trim();
+  let html = repairCorruptedHtml(rawHtml);
 
-  // Rewrite localStorage / sessionStorage inside <script> blocks so sandboxed iframes never throw SecurityError.
+  // Avoid double-injecting if already prepared.
+  if (html.includes("window.__hlLocalStorage")) {
+    return html;
+  }
+
   html = html.replace(
     /(<script(?![^>]*\bsrc=)[^>]*>)([\s\S]*?)(<\/script>)/gi,
     (_full, openTag: string, body: string, closeTag: string) => {
@@ -114,7 +159,6 @@ export function prepareSandboxedAppHtml(rawHtml: string): string {
     }
   );
 
-  // Inject the safe storage shim right after <head> (or at the top of <html>).
   if (/<head[^>]*>/i.test(html)) {
     html = html.replace(/<head[^>]*>/i, (match) => `${match}\n${SAFE_STORAGE_SHIM}`);
   } else if (/<html[^>]*>/i.test(html)) {

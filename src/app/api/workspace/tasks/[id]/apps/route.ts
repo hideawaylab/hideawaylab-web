@@ -49,6 +49,7 @@ export async function POST(request: Request, context: RouteContext) {
   const payload = body as {
     prompt?: unknown;
     model?: unknown;
+    fresh?: unknown;
   };
 
   const prompt =
@@ -74,6 +75,7 @@ export async function POST(request: Request, context: RouteContext) {
       taskId: id,
       prompt,
       modelOverride,
+      fresh: payload.fresh === true,
     });
     return NextResponse.json({ app }, { status: 201 });
   } catch (error) {

@@ -37,6 +37,7 @@ import {
 import { BrandMark } from "@/components/Navbar";
 import { logoutAction } from "@/app/workspace/actions";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { prepareSandboxedAppHtml } from "@/lib/app-html";
 import type {
   AgentRoleName,
   GeneratedAppRecord,
@@ -195,7 +196,9 @@ export function ProjectDetailWorkspace({
   }
 
   function handleDownloadAppHtml(app: GeneratedAppRecord) {
-    const blob = new Blob([app.htmlCode], { type: "text/html;charset=utf-8" });
+    const blob = new Blob([prepareSandboxedAppHtml(app.htmlCode)], {
+      type: "text/html;charset=utf-8",
+    });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -418,7 +421,10 @@ export function ProjectDetailWorkspace({
     }
   }
 
-  async function handleGenerateApp(e?: React.FormEvent) {
+  async function handleGenerateApp(
+    e?: React.FormEvent,
+    options?: { fresh?: boolean }
+  ) {
     e?.preventDefault();
     setActionError(null);
 
@@ -427,10 +433,11 @@ export function ProjectDetailWorkspace({
       return;
     }
 
+    const isFresh = Boolean(options?.fresh);
     const promptToSend =
       appPrompt.trim() ||
-      (apps.length === 0
-        ? "이 프로젝트 기획을 바탕으로 0원 파일럿으로 바로 써볼 수 있는 깔끔한 반응형 웹앱을 만들어 줘"
+      (apps.length === 0 || isFresh
+        ? "이 프로젝트 기획을 바탕으로 0원 파일럿으로 바로 써볼 수 있는 깔끔한 반응형 웹앱을 처음부터 완성도 있게 만들어 줘"
         : "기존 앱 UI와 사용성을 한 단계 더 다듬어 줘");
 
     setIsGeneratingApp(true);
@@ -441,6 +448,7 @@ export function ProjectDetailWorkspace({
         body: JSON.stringify({
           prompt: promptToSend,
           model: appModel,
+          fresh: isFresh,
         }),
       });
       const data = (await res.json()) as {
@@ -1216,6 +1224,18 @@ export function ProjectDetailWorkspace({
                       </>
                     )}
                   </button>
+                  {apps.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={isGeneratingApp || !hasGeminiApiKey}
+                      onClick={() => void handleGenerateApp(undefined, { fresh: true })}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-white/8 px-3.5 py-2.5 text-xs font-medium text-zinc-200 transition hover:bg-white/15 disabled:opacity-50"
+                      title="이전 버전 코드를 버리고 기획서 기반으로 처음부터 새로 생성"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>새로 생성</span>
+                    </button>
+                  )}
                 </div>
               </form>
 
@@ -1382,14 +1402,14 @@ export function ProjectDetailWorkspace({
                   {/* Isolated Live Sandbox Iframe or HTML Code */}
                   {showHtmlSource ? (
                     <pre className="max-h-[640px] overflow-auto rounded-2xl border border-white/10 bg-black/70 p-4 font-mono text-xs text-emerald-200">
-                      <code>{activeApp.htmlCode}</code>
+                      <code>{prepareSandboxedAppHtml(activeApp.htmlCode)}</code>
                     </pre>
                   ) : (
                     <div className="flex justify-center rounded-2xl border border-white/10 bg-[#07080a] p-3">
                       <iframe
                         key={`${activeApp.id}-${appViewport}`}
                         title={activeApp.appName}
-                        srcDoc={activeApp.htmlCode}
+                        srcDoc={prepareSandboxedAppHtml(activeApp.htmlCode)}
                         sandbox="allow-scripts allow-forms allow-downloads allow-popups"
                         className={`h-[640px] rounded-xl border border-white/10 bg-white transition-all ${
                           appViewport === "mobile" ? "w-[390px]" : "w-full"

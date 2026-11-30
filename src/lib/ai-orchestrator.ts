@@ -17,7 +17,11 @@ import {
   type WorkspaceTaskRecord,
 } from "./db";
 import { fetchReferenceUrls } from "./web-tools";
-import { extractGeneratedHtml, prepareSandboxedAppHtml } from "./app-html";
+import {
+  extractGeneratedHtml,
+  isBrokenOrTruncatedHtml,
+  prepareSandboxedAppHtml,
+} from "./app-html";
 
 export const ALLOWED_LEADER_MODELS: readonly LeaderModelId[] = [
   "gemini-4-hydrogen",
@@ -1388,6 +1392,7 @@ export async function generateOrRefinePilotApp(params: {
   taskId: string;
   prompt: string;
   modelOverride?: string;
+  fresh?: boolean;
 }): Promise<GeneratedAppRecord> {
   const task = getTaskWithLogs(params.taskId);
   if (!task) {
@@ -1395,7 +1400,14 @@ export async function generateOrRefinePilotApp(params: {
   }
 
   const existingApps = listGeneratedApps(params.taskId);
-  const latestApp = existingApps[0] ?? null;
+  const candidatePrev = existingApps[0] ?? null;
+  // Never feed a broken/corrupted previous HTML back into the model, or skip when CEO asks for fresh rebuild.
+  const latestApp =
+    !params.fresh &&
+    candidatePrev &&
+    !isBrokenOrTruncatedHtml(candidatePrev.htmlCode)
+      ? candidatePrev
+      : null;
   const recentMessages = listProjectMessages(params.taskId).slice(-6);
 
   const requestedModel = params.modelOverride || task.workerModel;
