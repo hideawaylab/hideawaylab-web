@@ -17,6 +17,7 @@ import {
   type WorkspaceTaskRecord,
 } from "./db";
 import { fetchReferenceUrls } from "./web-tools";
+import { extractGeneratedHtml, prepareSandboxedAppHtml } from "./app-html";
 
 export const ALLOWED_LEADER_MODELS: readonly LeaderModelId[] = [
   "gemini-4-hydrogen",
@@ -325,12 +326,6 @@ interface DebateResult {
   agreedChanges: string;
 }
 
-interface GeneratedAppPayload {
-  appName: string;
-  summary: string;
-  htmlCode: string;
-}
-
 async function gatherToolContext(
   task: WorkspaceTaskRecord,
   tools?: OrchestrationToolContext
@@ -397,7 +392,7 @@ async function runInitialDraft(
 
   const projectModeNote = isGeneral
     ? "⚠️ [일반 프로젝트 · 질문 모드]: 앱 개발이나 유료 구독 모델을 억지로 연결하지 마세요! 대표님이 물으신 주제와 목적 그 자체에 정확히 부합하는 실용적인 분석·답변·실행안을 작성하세요."
-    : "🚀 [수익화 앱 · 웹서비스 모드]: 0원 파일럿 웹앱(오라클 무료 서버 + hideawaylab.kr/apps 배포 가능)을 최우선 목표로 구체적인 기능 명세(PRD), 기술 설계, 0원 출시 전략, 최소 비용 재무 계획을 작성하세요.";
+    : "🚀 [수익화 앱 · 웹서비스 기획 모드]: 지금은 '기획·설계·재무 보고서' 단계입니다. (실제 앱 코드 생성은 이 보고서 완료 후 대표님이 '앱 생성 · 라이브 프리뷰' 탭에서 버튼을 눌러 실행합니다. 아직 앱을 실제로 만들어 배포했다고 허위로 쓰지 마세요!) 0원 파일럿 웹앱을 목표로 구체적인 기능 명세(PRD), 기술 설계, 0원 출시 전략, 최소 비용 재무 계획을 작성하세요.";
 
   const directiveHeader = [
     projectModeNote,
@@ -1386,6 +1381,8 @@ export async function sendProjectFollowUp(params: {
 
 /**
  * Built-in Hideaway App Builder: generates or refines a complete single-file interactive HTML web app.
+ * Outputs raw HTML directly (avoiding JSON-escaping corruption or truncation on long HTML/JS payloads)
+ * and rewrites storage calls for strict sandboxed iframe compatibility.
  */
 export async function generateOrRefinePilotApp(params: {
   taskId: string;
@@ -1410,13 +1407,21 @@ export async function generateOrRefinePilotApp(params: {
       model: requestedModel,
       system_instruction: [
         "당신은 하이드어웨이 랩의 수석 풀스택 웹앱 개발 AI입니다.",
-        "대표자의 프로젝트 기획과 요청을 바탕으로, 브라우저에서 즉시 실행 가능한 완성도 높은 **단일 파일 HTML5 웹앱 (`<!DOCTYPE html>...`)**을 생성하세요.",
+        "대표자의 프로젝트 기획과 요청을 바탕으로, 브라우저에서 즉시 실행 가능한 완성도 높은 **단일 파일 HTML5 웹앱**을 작성하세요.",
+        "",
+        "출력 형식 (반드시 이 형식만 출력, 마크다운 설명문 금지):",
+        "<!-- APP_NAME: 20자 이내 짧은 앱 이름 -->",
+        "<!-- APP_SUMMARY: 이번 버전에서 구현·개선된 핵심 기능 1~2줄 요약 -->",
+        "<!DOCTYPE html>",
+        "<html lang=\"ko\">",
+        "... (완전한 HTML, CSS, JavaScript 전체 코드) ...",
+        "</html>",
         "",
         "필수 구현 규칙:",
-        "1. `<script src=\"https://cdn.tailwindcss.com\"></script>`를 포함해 깔끔하고 현대적인 반응형(모바일+PC) 한국어 UI로 제작하세요.",
-        "2. 모든 기능(입력, 계산, 리스트 추가/수정/삭제, 필터, 통계, CSV/JSON 내보내기 등)이 실제 동작하는 순수 JavaScript로 구현되어야 합니다. 가짜 버튼이나 미구현 영역을 남기지 마세요.",
-        "3. 이 앱은 보안을 위해 격리된 iframe sandbox 안에서 실행되므로 외부 백엔드 API 호출이나 `localStorage` 오류(try/catch로 감싸고 메모리 상태 폴백)가 나지 않도록 안전하게 작성하세요.",
-        "4. 반드시 JSON 스키마(`appName`, `summary`, `htmlCode`)로만 출력하세요. `htmlCode`에는 마크다운 코드펜스(```html) 없이 순수 HTML 전체 문서만 넣으세요.",
+        "1. `<script src=\"https://cdn.tailwindcss.com\"></script>`와 함께, CDN이 느리거나 막혀도 예쁘게 보이도록 `<style>` 안에 기본 레이아웃·버튼·카드 스타일을 반드시 포함하세요.",
+        "2. 모든 버튼, 입력 폼, 목록 추가/수정/삭제, 필터, 계산/통계, CSV/JSON 내보내기 등이 순수 바닐라 JavaScript로 100% 실제 동작하게 만드세요. 동작하지 않는 가짜 버튼이나 '준비 중' 영역을 남기지 마세요.",
+        "3. 처음 열자마자 사용자가 앱의 기능을 체감할 수 있도록 현실적인 한국어 샘플 데이터 2~3개를 기본값으로 넣어두세요.",
+        "4. 반드시 `</html>`로 문서가 완전히 닫히도록 간결하고 군더더기 없는 코드로 작성하세요.",
       ].join("\n"),
       input: [
         `[프로젝트 제목] ${task.title}`,
@@ -1434,60 +1439,35 @@ export async function generateOrRefinePilotApp(params: {
       ]
         .filter(Boolean)
         .join("\n"),
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            appName: {
-              type: "string",
-              description: "짧고 명확한 앱 이름 (20자 이내)",
-            },
-            summary: {
-              type: "string",
-              description: "이번 버전에서 구현·개선된 핵심 기능 2~3줄 요약",
-            },
-            htmlCode: {
-              type: "string",
-              description:
-                "<!DOCTYPE html>로 시작하는 완전한 단일 파일 HTML/CSS/JS 웹앱 코드",
-            },
-          },
-          required: ["appName", "summary", "htmlCode"],
-        },
-      },
-      max_output_tokens: 8192,
+      max_output_tokens: 16384,
     },
     task.id
   );
 
-  const parsed = parseJsonSafe<GeneratedAppPayload>(res.outputText);
-  let htmlCode = parsed?.htmlCode?.trim() || "";
-  if (!htmlCode) {
-    // Fallback if model returned raw HTML outside JSON
-    const htmlStart = res.outputText.indexOf("<!DOCTYPE html>");
-    if (htmlStart >= 0) {
-      htmlCode = res.outputText.slice(htmlStart).replace(/```$/g, "").trim();
-    }
-  }
+  const parsed = extractGeneratedHtml(res.outputText);
+  const rawHtml = parsed.htmlCode;
 
-  if (!htmlCode || !htmlCode.toLowerCase().includes("<html")) {
+  if (
+    !rawHtml ||
+    !rawHtml.toLowerCase().includes("<html") ||
+    !rawHtml.toLowerCase().includes("</html>")
+  ) {
     throw new Error(
-      "앱 HTML 코드를 올바르게 생성하지 못했습니다. 지시를 조금 더 구체적으로 적어 다시 시도해 주세요."
+      "앱 HTML 코드가 끝까지 생성되지 않았습니다. 다시 한 번 [앱 생성] 버튼을 눌러주시거나 핵심 기능을 2~3개로 좁혀서 요청해 주세요."
     );
   }
 
-  const appName = parsed?.appName?.trim() || task.title.slice(0, 20);
+  const safeHtml = prepareSandboxedAppHtml(rawHtml);
+  const appName = parsed.appName || task.title.slice(0, 20);
   const summary =
-    parsed?.summary?.trim() ||
+    parsed.summary ||
     "프로젝트 기획을 바탕으로 즉시 실행 가능한 파일럿 웹앱을 생성했습니다.";
 
   const savedApp = createGeneratedAppVersion({
     taskId: task.id,
     appName,
     summary,
-    htmlCode,
+    htmlCode: safeHtml,
     promptUsed: params.prompt,
     modelUsed: res.usedModel,
   });

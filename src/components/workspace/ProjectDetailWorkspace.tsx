@@ -865,6 +865,46 @@ export function ProjectDetailWorkspace({
           {/* TAB 1: Final Report */}
           {activeTab === "report" && (
             <div className="mt-5 space-y-5">
+              {/* Clear CTA banner when this is an App project and v1 code hasn't been built yet */}
+              {task.projectType === "app" && apps.length === 0 && (
+                <div className="no-print flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-emerald-400/35 bg-gradient-to-r from-emerald-500/15 via-teal-500/10 to-[#101417] p-4">
+                  <div className="space-y-1">
+                    <p className="flex items-center gap-1.5 text-xs font-semibold text-emerald-200">
+                      <Rocket className="h-4 w-4 text-emerald-300" />
+                      <span>
+                        현재는 기획·재무 보고서 단계입니다 — 아직 실제 앱 코드는
+                        생성 전입니다
+                      </span>
+                    </p>
+                    <p className="text-xs text-zinc-300">
+                      오른쪽 버튼을 누르면 이 기획서를 바탕으로 바로 클릭해서
+                      써볼 수 있는 파일럿 웹앱(v1) 코드를 실제로 생성합니다.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isGeneratingApp || !hasGeminiApiKey}
+                    onClick={() => {
+                      setActiveTab("app");
+                      void handleGenerateApp();
+                    }}
+                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                  >
+                    {isGeneratingApp ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        <span>앱 코드 생성 중...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Rocket className="h-4 w-4" />
+                        <span>지금 바로 v1 웹앱 코드 생성하기</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
+
               <div className="rounded-xl border border-white/8 bg-black/30 p-6">
                 {task.finalReport ? (
                   <MarkdownRenderer content={task.finalReport} />
