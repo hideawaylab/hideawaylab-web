@@ -33,6 +33,7 @@ import {
   Smartphone,
   Trash2,
   UserCheck,
+  Users,
 } from "lucide-react";
 import { BrandMark } from "@/components/Navbar";
 import { logoutAction } from "@/app/workspace/actions";
@@ -105,6 +106,7 @@ export function ProjectDetailWorkspace({
   const [chatInput, setChatInput] = useState("");
   const [chatAgent, setChatAgent] = useState<AgentRoleName>("총괄 PM AI");
   const [chatModel, setChatModel] = useState<string>("gemini-3.5-flash-lite");
+  const [chatTeamDiscussion, setChatTeamDiscussion] = useState(false);
   const [isSendingChat, setIsSendingChat] = useState(false);
   const [busyProposalId, setBusyProposalId] = useState<number | null>(null);
 
@@ -380,6 +382,7 @@ export function ProjectDetailWorkspace({
           proposal: null,
           proposalStatus: null,
           appliedAppId: null,
+          teamNotes: [],
           createdAt: now,
         },
         {
@@ -393,6 +396,7 @@ export function ProjectDetailWorkspace({
           proposal: null,
           proposalStatus: null,
           appliedAppId: null,
+          teamNotes: [],
           createdAt: now,
         },
       ]);
@@ -409,6 +413,7 @@ export function ProjectDetailWorkspace({
           content: trimmed,
           targetAgent: chatAgent,
           model: chatModel,
+          teamDiscussion: chatTeamDiscussion,
         }),
       });
       const data = (await res.json()) as {
@@ -1150,6 +1155,49 @@ export function ProjectDetailWorkspace({
                             {formatTime(msg.createdAt)}
                           </span>
                         </div>
+
+                        {/* Expandable AI Team Meeting Minutes (when Team Discussion mode was used) */}
+                        {msg.teamNotes && msg.teamNotes.length > 0 && (
+                          <details className="mb-3 rounded-xl border border-indigo-400/25 bg-indigo-500/[0.07] px-3.5 py-2.5 text-xs">
+                            <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 font-medium text-indigo-200">
+                              <span className="inline-flex items-center gap-1.5">
+                                <Users className="h-3.5 w-3.5 text-indigo-300" />
+                                <span>
+                                  AI 팀 실무 회의 거쳐 종합됨 ({msg.teamNotes.length}명 의견 수렴:{" "}
+                                  {msg.teamNotes.map((n) => n.role.replace(" AI", "")).join(" · ")})
+                                </span>
+                              </span>
+                              <span className="text-[11px] text-indigo-300/80">
+                                회의록 펼치기 ▾
+                              </span>
+                            </summary>
+                            <div className="mt-3 space-y-2.5 border-t border-indigo-400/20 pt-3">
+                              {msg.teamNotes.map((note, nIdx) => (
+                                <div
+                                  key={`${note.role}-${nIdx}`}
+                                  className="rounded-lg border border-white/8 bg-black/35 p-3"
+                                >
+                                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                                    <span
+                                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                                        roleBadgeStyles[note.role] ??
+                                        "border-white/15 bg-white/5 text-zinc-300"
+                                      }`}
+                                    >
+                                      <Bot className="h-2.5 w-2.5" />
+                                      {note.role}
+                                    </span>
+                                    <span className="font-mono text-[10px] text-zinc-500">
+                                      {note.modelUsed}
+                                    </span>
+                                  </div>
+                                  <MarkdownRenderer content={note.opinion} compact />
+                                </div>
+                              ))}
+                            </div>
+                          </details>
+                        )}
+
                         <MarkdownRenderer content={msg.content} />
 
                         {/* Inline App Update Approval Proposal Card */}
@@ -1324,7 +1372,37 @@ export function ProjectDetailWorkspace({
                       </option>
                     </select>
                   </label>
+
+                  <button
+                    type="button"
+                    disabled={isSendingChat}
+                    onClick={() => setChatTeamDiscussion((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-medium transition disabled:opacity-50 ${
+                      chatTeamDiscussion
+                        ? "border-indigo-400/50 bg-indigo-500/20 text-indigo-100"
+                        : "border-white/10 bg-[#101217] text-zinc-400 hover:border-white/20 hover:text-zinc-200"
+                    }`}
+                    title="켜면 기획·개발·재무·마케팅 AI 팀원들이 먼저 각자 의견을 낸 뒤 총괄 담당 AI가 종합해서 답변합니다."
+                  >
+                    <Users className="h-3.5 w-3.5" />
+                    <span>
+                      {chatTeamDiscussion
+                        ? "AI 팀 회의 후 답변 ON"
+                        : "AI 팀 회의 후 답변 OFF (단독 빠른 답변)"}
+                    </span>
+                  </button>
                 </div>
+
+                {chatTeamDiscussion && (
+                  <p className="text-[11px] text-indigo-200/85">
+                    팀 회의 모드: 대표님 요청에 대해{" "}
+                    {task.projectType === "general"
+                      ? "기획·리서치 / 품질 리뷰어 / 재무 분석가"
+                      : "기획·리서치 / 개발 / 재무 / 마케팅"}{" "}
+                    AI가 먼저 실무 의견을 낸 뒤 <strong>{chatAgent}</strong>가
+                    종합해 답변합니다. (회의록은 채팅창과 활동 로그에 함께 저장됩니다)
+                  </p>
+                )}
 
                 <div className="flex flex-col gap-2 sm:flex-row">
                   <textarea
@@ -1332,23 +1410,41 @@ export function ProjectDetailWorkspace({
                     value={chatInput}
                     onChange={(e) => setChatInput(e.target.value)}
                     disabled={isSendingChat}
-                    placeholder={`${chatAgent}에게 추가 질문이나 요청사항을 입력하세요...`}
+                    placeholder={
+                      chatTeamDiscussion
+                        ? `AI 팀 회의를 거쳐 ${chatAgent}에게 종합 답변을 받을 요청을 입력하세요...`
+                        : `${chatAgent}에게 추가 질문이나 요청사항을 입력하세요...`
+                    }
                     className="flex-1 resize-none rounded-xl border border-white/12 bg-[#0b0d11] px-3.5 py-2.5 text-sm text-white placeholder:text-zinc-500 focus:border-sky-400/60 focus:outline-none"
                   />
                   <button
                     type="submit"
                     disabled={isSendingChat || !chatInput.trim()}
-                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-sky-500 px-5 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-sky-400 disabled:opacity-50"
+                    className={`inline-flex items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-sm font-semibold text-zinc-950 transition disabled:opacity-50 ${
+                      chatTeamDiscussion
+                        ? "bg-indigo-400 hover:bg-indigo-300"
+                        : "bg-sky-500 hover:bg-sky-400"
+                    }`}
                   >
                     {isSendingChat ? (
                       <>
                         <Loader2 className="h-4 w-4 animate-spin" />
-                        <span>답변 중...</span>
+                        <span>
+                          {chatTeamDiscussion
+                            ? "AI 팀 회의 · 종합 중..."
+                            : "답변 중..."}
+                        </span>
                       </>
                     ) : (
                       <>
-                        <Send className="h-4 w-4" />
-                        <span>질문 보내기</span>
+                        {chatTeamDiscussion ? (
+                          <Users className="h-4 w-4" />
+                        ) : (
+                          <Send className="h-4 w-4" />
+                        )}
+                        <span>
+                          {chatTeamDiscussion ? "팀 회의 후 답변 받기" : "질문 보내기"}
+                        </span>
                       </>
                     )}
                   </button>

@@ -51,6 +51,7 @@ export async function POST(request: Request, context: RouteContext) {
     content?: unknown;
     targetAgent?: unknown;
     model?: unknown;
+    teamDiscussion?: unknown;
   };
 
   const content =
@@ -80,6 +81,7 @@ export async function POST(request: Request, context: RouteContext) {
       content,
       targetAgent,
       modelOverride,
+      teamDiscussion: payload.teamDiscussion === true,
     });
     return NextResponse.json(result, { status: 201 });
   } catch (error) {

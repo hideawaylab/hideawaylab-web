@@ -17,6 +17,7 @@ import {
   type ProjectMessageRecord,
   type ProjectType,
   type TaskMode,
+  type TeamMeetingNote,
   type WorkerModelId,
   type WorkspaceTaskRecord,
 } from "./db";
@@ -1352,6 +1353,11 @@ function buildCumulativeAppHistoryContext(apps: GeneratedAppRecord[]): {
 
 /**
  * Continuous follow-up conversation inside a project (persisted to `project_messages`).
+ * Supports two modes:
+ * - Solo quick reply (default): single call to the selected agent.
+ * - Team council discussion (`teamDiscussion: true`): gathers specialist opinions from
+ *   Planning, Dev, Finance, Marketing/Reviewer in gentle staggered batches, logs the
+ *   meeting minutes, and lets the target agent (typically 총괄 PM AI) synthesize the final answer.
  * When a chat turn requires an app patch/update (e.g. v3 -> v3.1), returns a structured
  * approval proposal instead of telling the CEO to copy-paste HTML manually.
  */
@@ -1360,6 +1366,7 @@ export async function sendProjectFollowUp(params: {
   content: string;
   targetAgent: AgentRoleName;
   modelOverride?: string;
+  teamDiscussion?: boolean;
 }): Promise<{
   userMessage: ProjectMessageRecord;
   aiMessage: ProjectMessageRecord;
@@ -1372,7 +1379,9 @@ export async function sendProjectFollowUp(params: {
   const userMessage = addProjectMessage({
     taskId: params.taskId,
     senderRole: "대표자",
-    targetAgent: params.targetAgent,
+    targetAgent: params.teamDiscussion
+      ? `${params.targetAgent} · AI 팀 회의`
+      : params.targetAgent,
     content: params.content,
   });
 
@@ -1420,6 +1429,106 @@ export async function sendProjectFollowUp(params: {
   );
 
   const ai = getClient();
+  const baseProjectContext = [
+    `[프로젝트 정보] ${task.id} · ${task.title} (${task.category})`,
+    `[원본 지시]\n${task.directive}`,
+    task.finalReport
+      ? `\n[현재 최종 보고서 요약]\n${task.finalReport.slice(0, 3500)}`
+      : "",
+    task.financeSummary
+      ? `\n[재무 분석 요약]\n${task.financeSummary.slice(0, 1200)}`
+      : "",
+    latestApp
+      ? `\n[현재 앱 상태] 최신 버전: ${latestApp.versionLabel} (${latestApp.appName}) / 공개 배포 상태: ${latestApp.isPublished ? `공개 중 (고정 주소: https://hideawaylab.kr/apps/${task.id.toLowerCase()})` : "미공개"} / 요약: ${latestApp.summary}`
+      : "\n[현재 앱 상태] 아직 생성된 웹앱 버전 없음",
+    cumulativeHistory.historyText
+      ? `\n[지금까지의 누적 앱 업데이트 이력 — 추후 업데이트 시 절대 누락 금지]\n${cumulativeHistory.historyText}`
+      : "",
+    cumulativeHistory.cumulativeFeatures.length > 0
+      ? `\n[필수 보존 누적 기능 목록]\n${cumulativeHistory.cumulativeFeatures.map((f) => `- ${f}`).join("\n")}`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const teamNotes: TeamMeetingNote[] = [];
+
+  if (params.teamDiscussion) {
+    const candidatePool: AgentRoleName[] =
+      task.projectType === "general"
+        ? ["기획 · 리서치 AI", "품질 리뷰어 AI", "재무 분석가 AI", "개발 AI"]
+        : [
+            "기획 · 리서치 AI",
+            "개발 AI",
+            "재무 분석가 AI",
+            "마케팅 · 카피 AI",
+            "품질 리뷰어 AI",
+          ];
+    const desiredCount = task.projectType === "general" ? 3 : 4;
+    const councilRoles = candidatePool
+      .filter((r) => r !== params.targetAgent)
+      .slice(0, desiredCount);
+
+    const runCouncilMember = async (
+      role: AgentRoleName
+    ): Promise<TeamMeetingNote> => {
+      const memberRes = await callGeminiWithFallback(
+        ai,
+        {
+          model: task.workerModel,
+          system_instruction: [
+            personaGuide[role] ?? personaGuide["기획 · 리서치 AI"],
+            "지금은 대표자의 추가 요청에 대해 하이드어웨이 랩 AI 팀 긴급 실무 회의를 진행 중입니다.",
+            "당신의 전문 분야 관점에서 총괄 PM에게 보고할 핵심 의견만 4~6줄(핵심 제안, 주의할 리스크/허점, 구체적 실행 포인트)로 군더더기 없이 간결하고 날카롭게 정리하세요.",
+            "한국어 존댓말 마크다운 글머리표로 작성하세요.",
+          ].join("\n"),
+          input: [
+            baseProjectContext,
+            `\n[최근 대화 맥락]\n${historyBlock.slice(-2500)}`,
+            `\n[이번 회의 안건 — 대표자 최신 요청]\n${params.content}`,
+          ].join("\n"),
+          max_output_tokens: 700,
+        },
+        task.id
+      );
+
+      return {
+        role,
+        opinion:
+          memberRes.outputText?.trim() || "(이번 안건에 대한 별도 의견 없음)",
+        modelUsed: memberRes.usedModel,
+      };
+    };
+
+    // Run in gentle 2-at-a-time staggered batches to stay friendly with Free Tier RPM limits.
+    for (let i = 0; i < councilRoles.length; i += 2) {
+      const batch = councilRoles.slice(i, i + 2);
+      const batchResults = await Promise.all(batch.map(runCouncilMember));
+      teamNotes.push(...batchResults);
+      if (i + 2 < councilRoles.length) {
+        await sleep(600);
+      }
+    }
+
+    const meetingSummaryMarkdown = teamNotes
+      .map((n) => `### ${n.role} (${n.modelUsed})\n${n.opinion}`)
+      .join("\n\n");
+
+    addAgentLog({
+      taskId: task.id,
+      agentRole: params.targetAgent,
+      stepTitle: `연속 대화 · AI 팀 회의 (${teamNotes.length}명 의견 수렴)`,
+      content: `**안건(대표자 요청)**: ${params.content}\n\n${meetingSummaryMarkdown}`,
+    });
+  }
+
+  const teamNotesBlock =
+    teamNotes.length > 0
+      ? `\n[AI 팀 실무 회의 의견 (${teamNotes.length}명 참여) — 반드시 각 팀원의 핵심 제안과 리스크를 종합해 최종 답변에 녹여내세요]\n${teamNotes
+          .map((n) => `### ${n.role}\n${n.opinion}`)
+          .join("\n\n")}`
+      : "";
+
   const res = await callGeminiWithFallback(
     ai,
     {
@@ -1429,6 +1538,11 @@ export async function sendProjectFollowUp(params: {
         task.projectType === "general"
           ? "이 프로젝트는 '일반 프로젝트 · 질문'입니다. 대표님이 원하지 않는 한 앱 개발이나 수익화 모델을 억지로 붙이지 마세요."
           : "이 프로젝트는 '수익화 앱 · 웹서비스'이며 1차 목표는 추가 비용 0원 파일럿입니다.",
+        ...(teamNotes.length > 0
+          ? [
+              "이번 요청은 [AI 팀 회의 모드]로 진행되었습니다. 아래 전달된 AI 팀원들의 분야별 검토 의견을 모두 종합해 ① 팀 합의 결론, ② 주요 쟁점/리스크 보완안, ③ 대표님께 추천하는 구체적 실행 단계를 명쾌하게 보고하세요.",
+            ]
+          : []),
         "",
         "매우 중요한 시스템 연동 규칙 (반드시 준수):",
         "1. 이 워크스페이스는 채팅 승인 버튼과 앱 빌더/배포 시스템이 직접 연동되어 있습니다.",
@@ -1439,24 +1553,9 @@ export async function sendProjectFollowUp(params: {
         "6. 한국어 존댓말과 깔끔한 마크다운 서식으로 답하세요.",
       ].join("\n"),
       input: [
-        `[프로젝트 정보] ${task.id} · ${task.title} (${task.category})`,
-        `[원본 지시]\n${task.directive}`,
-        task.finalReport
-          ? `\n[현재 최종 보고서 요약]\n${task.finalReport.slice(0, 4000)}`
-          : "",
-        task.financeSummary
-          ? `\n[재무 분석 요약]\n${task.financeSummary.slice(0, 1500)}`
-          : "",
-        latestApp
-          ? `\n[현재 앱 상태] 최신 버전: ${latestApp.versionLabel} (${latestApp.appName}) / 공개 배포 상태: ${latestApp.isPublished ? `공개 중 (고정 주소: https://hideawaylab.kr/apps/${task.id.toLowerCase()})` : "미공개"} / 요약: ${latestApp.summary}`
-          : "\n[현재 앱 상태] 아직 생성된 웹앱 버전 없음",
-        cumulativeHistory.historyText
-          ? `\n[지금까지의 누적 앱 업데이트 이력 — 추후 업데이트 시 절대 누락 금지]\n${cumulativeHistory.historyText}`
-          : "",
-        cumulativeHistory.cumulativeFeatures.length > 0
-          ? `\n[필수 보존 누적 기능 목록]\n${cumulativeHistory.cumulativeFeatures.map((f) => `- ${f}`).join("\n")}`
-          : "",
+        baseProjectContext,
         `\n[지금까지의 연속 대화 기록]\n${historyBlock}`,
+        teamNotesBlock,
         `\n위 맥락을 바탕으로 대표자의 최신 요청("${params.content}")에 이어서 답변하세요.`,
       ]
         .filter(Boolean)
@@ -1541,6 +1640,7 @@ export async function sendProjectFollowUp(params: {
     modelUsed: res.usedModel,
     proposal,
     proposalStatus: proposal ? "pending" : null,
+    teamNotes: teamNotes.length > 0 ? teamNotes : null,
   });
 
   return { userMessage, aiMessage };

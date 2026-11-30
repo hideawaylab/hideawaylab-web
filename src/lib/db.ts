@@ -63,6 +63,12 @@ export interface AgentLogRecord {
   createdAt: string;
 }
 
+export interface TeamMeetingNote {
+  role: AgentRoleName;
+  opinion: string;
+  modelUsed: string;
+}
+
 export interface ProjectMessageRecord {
   id: number;
   taskId: string;
@@ -73,6 +79,7 @@ export interface ProjectMessageRecord {
   proposal: AppUpdateProposal | null;
   proposalStatus: ProposalStatus | null;
   appliedAppId: number | null;
+  teamNotes: TeamMeetingNote[];
   createdAt: string;
 }
 
@@ -175,6 +182,7 @@ interface RawMessageRow {
   proposal_json: string | null;
   proposal_status: string | null;
   applied_app_id: number | null;
+  team_notes_json: string | null;
   created_at: string;
 }
 
@@ -274,6 +282,7 @@ function getDb(): DatabaseSync {
       proposal_json TEXT,
       proposal_status TEXT,
       applied_app_id INTEGER,
+      team_notes_json TEXT,
       created_at TEXT NOT NULL,
       FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
     );
@@ -371,6 +380,10 @@ function getDb(): DatabaseSync {
       name: "applied_app_id",
       sql: "ALTER TABLE project_messages ADD COLUMN applied_app_id INTEGER",
     },
+    {
+      name: "team_notes_json",
+      sql: "ALTER TABLE project_messages ADD COLUMN team_notes_json TEXT",
+    },
   ]);
 
   ensureTableColumns(db, "generated_apps", [
@@ -457,6 +470,23 @@ function mapLogRow(row: RawLogRow): AgentLogRecord {
   };
 }
 
+function parseTeamNotes(raw: string | null): TeamMeetingNote[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is TeamMeetingNote =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as TeamMeetingNote).role === "string" &&
+        typeof (item as TeamMeetingNote).opinion === "string"
+    );
+  } catch {
+    return [];
+  }
+}
+
 function mapMessageRow(row: RawMessageRow): ProjectMessageRecord {
   return {
     id: row.id,
@@ -468,6 +498,7 @@ function mapMessageRow(row: RawMessageRow): ProjectMessageRecord {
     proposal: parseProposal(row.proposal_json),
     proposalStatus: (row.proposal_status as ProposalStatus | null) ?? null,
     appliedAppId: row.applied_app_id ?? null,
+    teamNotes: parseTeamNotes(row.team_notes_json),
     createdAt: row.created_at,
   };
 }
@@ -744,6 +775,7 @@ export function addProjectMessage(params: {
   modelUsed?: string | null;
   proposal?: AppUpdateProposal | null;
   proposalStatus?: ProposalStatus | null;
+  teamNotes?: TeamMeetingNote[] | null;
 }): ProjectMessageRecord {
   const db = getDb();
   const now = new Date().toISOString();
@@ -751,8 +783,8 @@ export function addProjectMessage(params: {
     .prepare(
       `INSERT INTO project_messages (
         task_id, sender_role, target_agent, content, model_used,
-        proposal_json, proposal_status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        proposal_json, proposal_status, team_notes_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       params.taskId,
@@ -762,6 +794,9 @@ export function addProjectMessage(params: {
       params.modelUsed ?? null,
       params.proposal ? JSON.stringify(params.proposal) : null,
       params.proposal ? (params.proposalStatus ?? "pending") : null,
+      params.teamNotes && params.teamNotes.length > 0
+        ? JSON.stringify(params.teamNotes)
+        : null,
       now
     );
 
