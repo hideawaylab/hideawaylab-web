@@ -12,14 +12,14 @@ interface BeforeInstallPromptEvent extends Event {
 interface PilotAppShellProps {
   brandName: string;
   appName: string;
-  version: number;
+  versionLabel: string;
   htmlCode: string;
 }
 
 export function PilotAppShell({
   brandName,
   appName,
-  version,
+  versionLabel,
   htmlCode,
 }: PilotAppShellProps) {
   const [deferredPrompt, setDeferredPrompt] =
@@ -97,7 +97,7 @@ export function PilotAppShell({
             <span className="text-zinc-600">/</span>
             <span className="truncate font-medium text-white">{appName}</span>
             <span className="hidden rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-300 sm:inline">
-              v{version}
+              {versionLabel}
             </span>
           </div>
 

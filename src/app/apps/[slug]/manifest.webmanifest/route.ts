@@ -18,13 +18,14 @@ export async function GET(_request: Request, context: ManifestContext) {
   const shortName =
     app.appName.length > 12 ? app.appName.slice(0, 12) : app.appName;
 
+  const canonicalSlug = slug.toLowerCase();
   const manifest = {
-    id: `/apps/${app.slug}`,
+    id: `/apps/${canonicalSlug}`,
     name: app.appName,
     short_name: shortName,
     description: app.summary,
-    start_url: `/apps/${app.slug}`,
-    scope: `/apps/${app.slug}`,
+    start_url: `/apps/${canonicalSlug}`,
+    scope: `/apps/${canonicalSlug}`,
     display: "standalone",
     orientation: "portrait-primary",
     background_color: "#090a0c",

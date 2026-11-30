@@ -32,7 +32,7 @@ export async function generateMetadata({
   return {
     title: app.appName,
     description: app.summary,
-    manifest: `/apps/${app.slug}/manifest.webmanifest`,
+    manifest: `/apps/${slug.toLowerCase()}/manifest.webmanifest`,
     appleWebApp: {
       capable: true,
       statusBarStyle: "black-translucent",
@@ -59,7 +59,7 @@ export default async function PublicPilotAppPage({
     <PilotAppShell
       brandName={siteConfig.brand.nameEn}
       appName={app.appName}
-      version={app.version}
+      versionLabel={app.versionLabel}
       htmlCode={prepareSandboxedAppHtml(app.htmlCode)}
     />
   );

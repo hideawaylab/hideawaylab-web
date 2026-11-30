@@ -2,12 +2,16 @@ import { GoogleGenAI } from "@google/genai";
 import {
   addAgentLog,
   addProjectMessage,
+  computeNextVersionLabel,
   createGeneratedAppVersion,
+  getProjectMessage,
   getTaskWithLogs,
   listGeneratedApps,
   listProjectMessages,
+  updateProjectMessageProposal,
   updateTask,
   type AgentRoleName,
+  type AppUpdateProposal,
   type GeneratedAppRecord,
   type LeaderModelId,
   type ProjectMessageRecord,
@@ -1285,8 +1289,19 @@ export async function reviseTaskWithFeedback(
   return getTaskWithLogs(taskId)!;
 }
 
+interface FollowUpStructuredResponse {
+  reply: string;
+  needsAppUpdate: boolean;
+  bumpType?: "patch" | "major";
+  proposalTitle?: string;
+  changeSummary?: string;
+  buildInstruction?: string;
+}
+
 /**
  * Continuous follow-up conversation inside a project (persisted to `project_messages`).
+ * When a chat turn requires an app patch/update (e.g. v3 -> v3.1), returns a structured
+ * approval proposal instead of telling the CEO to copy-paste HTML manually.
  */
 export async function sendProjectFollowUp(params: {
   taskId: string;
@@ -1311,7 +1326,8 @@ export async function sendProjectFollowUp(params: {
 
   const history = listProjectMessages(params.taskId).slice(-12);
   const apps = listGeneratedApps(params.taskId);
-  const latestApp = apps[0];
+  const latestApp = apps[0] ?? null;
+  const currentVersionLabel = latestApp?.versionLabel ?? null;
 
   const isLeaderRole =
     params.targetAgent === "총괄 PM AI" ||
@@ -1335,8 +1351,20 @@ export async function sendProjectFollowUp(params: {
   };
 
   const historyBlock = history
-    .map((m) => `[${m.senderRole}${m.targetAgent ? ` → ${m.targetAgent}` : ""}]\n${m.content}`)
+    .map(
+      (m) =>
+        `[${m.senderRole}${m.targetAgent ? ` → ${m.targetAgent}` : ""}]\n${m.content}`
+    )
     .join("\n\n");
+
+  const nextPatchPreview = computeNextVersionLabel(
+    currentVersionLabel,
+    "patch"
+  );
+  const nextMajorPreview = computeNextVersionLabel(
+    currentVersionLabel,
+    "major"
+  );
 
   const ai = getClient();
   const res = await callGeminiWithFallback(
@@ -1348,36 +1376,111 @@ export async function sendProjectFollowUp(params: {
         task.projectType === "general"
           ? "이 프로젝트는 '일반 프로젝트 · 질문'입니다. 대표님이 원하지 않는 한 앱 개발이나 수익화 모델을 억지로 붙이지 마세요."
           : "이 프로젝트는 '수익화 앱 · 웹서비스'이며 1차 목표는 추가 비용 0원 파일럿입니다.",
-        "한국어 존댓말과 깔끔한 마크다운 서식으로 답하세요.",
-      ].join("\n\n"),
+        "",
+        "매우 중요한 시스템 연동 규칙 (반드시 준수):",
+        "1. 이 워크스페이스는 채팅 승인 버튼과 앱 빌더/배포 시스템이 직접 연동되어 있습니다.",
+        "2. 절대 대표님께 'HTML 코드를 복사해서 붙여넣으세요' 또는 '토글을 껐다 켜세요' 같은 수동 작업 지시를 하지 마세요! 거짓 코드를 채팅에 길게 붙여넣지도 마세요.",
+        `3. 대화 중 앱의 기능 추가, 버그 수정, UI 개선, 설정 변경 등 실제 앱 업데이트가 필요하다고 판단되면 반드시 JSON의 \`needsAppUpdate\`를 \`true\`로 설정하세요. 사소한 패치/개선이면 \`bumpType: "patch"\` (${nextPatchPreview}), 큰 구조 변경이면 \`bumpType: "major"\` (${nextMajorPreview})로 지정하고, \`reply\` 마지막에 '아래 승인 버튼을 눌러 ${nextPatchPreview}(또는 ${nextMajorPreview}) 업데이트를 바로 반영할까요?'라고 정중히 여쭤보세요.`,
+        "4. 단순 질의응답이나 정보 질문(앱 코드 수정이 필요 없는 경우)이면 `needsAppUpdate: false`로 설정하세요.",
+        "5. 한국어 존댓말과 깔끔한 마크다운 서식으로 답하세요.",
+      ].join("\n"),
       input: [
         `[프로젝트 정보] ${task.id} · ${task.title} (${task.category})`,
         `[원본 지시]\n${task.directive}`,
         task.finalReport
-          ? `\n[현재 최종 보고서 요약]\n${task.finalReport.slice(0, 4500)}`
+          ? `\n[현재 최종 보고서 요약]\n${task.finalReport.slice(0, 4000)}`
           : "",
         task.financeSummary
-          ? `\n[재무 분석 요약]\n${task.financeSummary.slice(0, 2000)}`
+          ? `\n[재무 분석 요약]\n${task.financeSummary.slice(0, 1500)}`
           : "",
         latestApp
-          ? `\n[생성된 최신 파일럿 앱] v${latestApp.version} ${latestApp.appName}: ${latestApp.summary}`
-          : "",
+          ? `\n[현재 앱 상태] 최신 버전: ${latestApp.versionLabel} (${latestApp.appName}) / 공개 배포 상태: ${latestApp.isPublished ? `공개 중 (고정 주소: https://hideawaylab.kr/apps/${task.id.toLowerCase()})` : "미공개"} / 요약: ${latestApp.summary}`
+          : "\n[현재 앱 상태] 아직 생성된 웹앱 버전 없음",
         `\n[지금까지의 연속 대화 기록]\n${historyBlock}`,
         `\n위 맥락을 바탕으로 대표자의 최신 요청("${params.content}")에 이어서 답변하세요.`,
       ]
         .filter(Boolean)
         .join("\n"),
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            reply: {
+              type: "string",
+              description: "대표자에게 보여줄 마크다운 답변 본문",
+            },
+            needsAppUpdate: {
+              type: "boolean",
+              description:
+                "이번 대화 내용으로 앱 코드/설정 업데이트 승인을 요청해야 하면 true, 단순 답변이면 false",
+            },
+            bumpType: {
+              type: "string",
+              enum: ["patch", "major"],
+              description: "사소한 수정·패치는 patch(v3.1), 큰 개편은 major(v4)",
+            },
+            proposalTitle: {
+              type: "string",
+              description: "업데이트 제안 제목 (30자 이내)",
+            },
+            changeSummary: {
+              type: "string",
+              description:
+                "승인 시 앱에 반영될 핵심 변경 사항 2~4줄 요약 (마크다운 글머리표)",
+            },
+            buildInstruction: {
+              type: "string",
+              description:
+                "대표 승인 시 개발 AI(App Builder)가 앱 코드에 그대로 구현해야 할 상세 기술 지시서",
+            },
+          },
+          required: ["reply", "needsAppUpdate"],
+        },
+      },
       max_output_tokens: 3072,
     },
     task.id
   );
 
+  const parsed = parseJsonSafe<FollowUpStructuredResponse>(res.outputText);
+  const replyText =
+    parsed?.reply?.trim() || res.outputText || "응답을 생성하지 못했습니다.";
+
+  let proposal: AppUpdateProposal | null = null;
+  if (
+    parsed?.needsAppUpdate &&
+    parsed.buildInstruction &&
+    parsed.buildInstruction.trim().length > 0
+  ) {
+    const bumpType: "patch" | "major" =
+      parsed.bumpType === "major" ? "major" : "patch";
+    const proposedVersion = computeNextVersionLabel(
+      currentVersionLabel,
+      bumpType
+    );
+    proposal = {
+      bumpType,
+      proposedVersion,
+      title:
+        parsed.proposalTitle?.trim() ||
+        `${proposedVersion} 앱 업데이트 및 설정 반영`,
+      changeSummary:
+        parsed.changeSummary?.trim() ||
+        "- 대화에서 논의된 수정 사항을 앱 코드 및 배포 설정에 반영합니다.",
+      buildInstruction: parsed.buildInstruction.trim(),
+    };
+  }
+
   const aiMessage = addProjectMessage({
     taskId: params.taskId,
     senderRole: params.targetAgent,
     targetAgent: "대표자",
-    content: res.outputText || "응답을 생성하지 못했습니다.",
+    content: replyText,
     modelUsed: res.usedModel,
+    proposal,
+    proposalStatus: proposal ? "pending" : null,
   });
 
   return { userMessage, aiMessage };
@@ -1393,6 +1496,8 @@ export async function generateOrRefinePilotApp(params: {
   prompt: string;
   modelOverride?: string;
   fresh?: boolean;
+  versionLabel?: string;
+  autoPublish?: boolean;
 }): Promise<GeneratedAppRecord> {
   const task = getTaskWithLogs(params.taskId);
   if (!task) {
@@ -1445,7 +1550,7 @@ export async function generateOrRefinePilotApp(params: {
           ? `\n[최근 대표자 추가 대화]\n${recentMessages.map((m) => `[${m.senderRole}] ${m.content}`).join("\n")}`
           : "",
         latestApp
-          ? `\n[이전 버전(v${latestApp.version}) HTML 코드 — 아래 새 요청사항을 반영해 개선하세요]\n${latestApp.htmlCode.slice(0, 14000)}`
+          ? `\n[이전 버전(${latestApp.versionLabel}) HTML 코드 — 아래 새 요청사항을 반영해 개선하세요]\n${latestApp.htmlCode.slice(0, 14000)}`
           : "",
         `\n[이번 앱 생성/수정 지시]\n${params.prompt}`,
       ]
@@ -1470,7 +1575,7 @@ export async function generateOrRefinePilotApp(params: {
   }
 
   const safeHtml = prepareSandboxedAppHtml(rawHtml);
-  const appName = parsed.appName || task.title.slice(0, 20);
+  const appName = parsed.appName || latestApp?.appName || task.title.slice(0, 20);
   const summary =
     parsed.summary ||
     "프로젝트 기획을 바탕으로 즉시 실행 가능한 파일럿 웹앱을 생성했습니다.";
@@ -1482,14 +1587,77 @@ export async function generateOrRefinePilotApp(params: {
     htmlCode: safeHtml,
     promptUsed: params.prompt,
     modelUsed: res.usedModel,
+    versionLabel: params.versionLabel,
+    isPublished: params.autoPublish === true,
   });
 
   addAgentLog({
     taskId: task.id,
     agentRole: "개발 AI",
-    stepTitle: `파일럿 앱 v${savedApp.version} 생성 완료 (${res.usedModel})`,
-    content: `**앱 이름**: ${savedApp.appName}\n**요약**: ${savedApp.summary}\n**공개 경로(배포 시)**: \`/apps/${savedApp.slug}\``,
+    stepTitle: `파일럿 앱 ${savedApp.versionLabel} ${savedApp.isPublished ? "생성 및 즉시 라이브 배포" : "생성 완료"} (${res.usedModel})`,
+    content: `**앱 이름**: ${savedApp.appName}\n**버전**: ${savedApp.versionLabel}\n**요약**: ${savedApp.summary}\n**고정 공개 주소**: \`/apps/${task.id.toLowerCase()}\``,
   });
 
   return savedApp;
+}
+
+/**
+ * Executes a CEO-approved chat update proposal: builds the patch/major version (e.g. v3.1),
+ * updates app config & publish state, and posts a confirmation message back in the chat thread.
+ */
+export async function approveMessageAppUpdate(params: {
+  taskId: string;
+  messageId: number;
+  publishImmediately: boolean;
+  modelOverride?: string;
+}): Promise<{
+  updatedMessage: ProjectMessageRecord;
+  confirmationMessage: ProjectMessageRecord;
+  app: GeneratedAppRecord;
+}> {
+  const msg = getProjectMessage(params.messageId, params.taskId);
+  if (!msg || !msg.proposal) {
+    throw new Error("승인할 앱 업데이트 제안을 찾을 수 없습니다.");
+  }
+
+  const existingApps = listGeneratedApps(params.taskId);
+  const currentLatestLabel = existingApps[0]?.versionLabel ?? null;
+  const resolvedVersionLabel = computeNextVersionLabel(
+    currentLatestLabel,
+    msg.proposal.bumpType
+  );
+
+  const builtApp = await generateOrRefinePilotApp({
+    taskId: params.taskId,
+    prompt: msg.proposal.buildInstruction,
+    modelOverride: params.modelOverride,
+    versionLabel: resolvedVersionLabel,
+    autoPublish: params.publishImmediately,
+  });
+
+  const updatedMessage = updateProjectMessageProposal({
+    messageId: params.messageId,
+    taskId: params.taskId,
+    status: "approved",
+    appliedAppId: builtApp.id,
+  })!;
+
+  const stableUrl = `https://hideawaylab.kr/apps/${params.taskId.toLowerCase()}`;
+  const confirmationContent = params.publishImmediately
+    ? `✅ **대표님 승인으로 \`${builtApp.versionLabel}\` 업데이트 및 즉시 라이브 배포가 완료되었습니다!**\n\n- **적용 버전**: \`${builtApp.versionLabel}\` (${builtApp.appName})\n- **변경 요약**: ${builtApp.summary}\n- **고정 공개 주소 (즉시 갱신됨)**: ${stableUrl}\n\n상단의 **앱 생성 · 라이브 프리뷰** 탭에서 바로 확인하시거나 위 공개 주소로 접속해 보세요.`
+    : `✅ **대표님 승인으로 \`${builtApp.versionLabel}\` 업데이트가 생성되었습니다 (배포 대기 상태).**\n\n- **생성 버전**: \`${builtApp.versionLabel}\` (${builtApp.appName})\n- **변경 요약**: ${builtApp.summary}\n\n상단의 **앱 생성 · 라이브 프리뷰** 탭에서 동작을 확인하신 뒤 원하실 때 공개 배포를 켜실 수 있습니다.`;
+
+  const confirmationMessage = addProjectMessage({
+    taskId: params.taskId,
+    senderRole: "총괄 PM AI",
+    targetAgent: "대표자",
+    content: confirmationContent,
+    modelUsed: builtApp.modelUsed,
+  });
+
+  return {
+    updatedMessage,
+    confirmationMessage,
+    app: builtApp,
+  };
 }

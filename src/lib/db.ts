@@ -44,6 +44,16 @@ export type AgentRoleName =
   | "실무 도구"
   | "대표자";
 
+export type ProposalStatus = "pending" | "approved" | "dismissed";
+
+export interface AppUpdateProposal {
+  bumpType: "patch" | "major";
+  proposedVersion: string;
+  title: string;
+  changeSummary: string;
+  buildInstruction: string;
+}
+
 export interface AgentLogRecord {
   id: number;
   taskId: string;
@@ -60,6 +70,9 @@ export interface ProjectMessageRecord {
   targetAgent: string | null;
   content: string;
   modelUsed: string | null;
+  proposal: AppUpdateProposal | null;
+  proposalStatus: ProposalStatus | null;
+  appliedAppId: number | null;
   createdAt: string;
 }
 
@@ -67,6 +80,7 @@ export interface GeneratedAppRecord {
   id: number;
   taskId: string;
   version: number;
+  versionLabel: string;
   slug: string;
   appName: string;
   summary: string;
@@ -157,6 +171,9 @@ interface RawMessageRow {
   target_agent: string | null;
   content: string;
   model_used: string | null;
+  proposal_json: string | null;
+  proposal_status: string | null;
+  applied_app_id: number | null;
   created_at: string;
 }
 
@@ -164,6 +181,7 @@ interface RawAppRow {
   id: number;
   task_id: string;
   version: number;
+  version_label: string | null;
   slug: string;
   app_name: string;
   summary: string;
@@ -177,67 +195,15 @@ interface RawAppRow {
 
 let dbInstance: DatabaseSync | null = null;
 
-function ensureTaskColumns(db: DatabaseSync): void {
-  const cols = db.prepare("PRAGMA table_info(tasks)").all() as Array<{
+function ensureTableColumns(
+  db: DatabaseSync,
+  tableName: string,
+  migrations: Array<{ name: string; sql: string }>
+): void {
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
     name: string;
   }>;
   const existing = new Set(cols.map((c) => c.name));
-
-  const migrations: Array<{ name: string; sql: string }> = [
-    {
-      name: "project_type",
-      sql: "ALTER TABLE tasks ADD COLUMN project_type TEXT NOT NULL DEFAULT 'app'",
-    },
-    {
-      name: "category",
-      sql: "ALTER TABLE tasks ADD COLUMN category TEXT NOT NULL DEFAULT '앱 · 서비스 개발'",
-    },
-    {
-      name: "leader_model",
-      sql: "ALTER TABLE tasks ADD COLUMN leader_model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen'",
-    },
-    {
-      name: "worker_model",
-      sql: "ALTER TABLE tasks ADD COLUMN worker_model TEXT NOT NULL DEFAULT 'gemini-3.5-flash-lite'",
-    },
-    {
-      name: "max_review_rounds",
-      sql: "ALTER TABLE tasks ADD COLUMN max_review_rounds INTEGER NOT NULL DEFAULT 2",
-    },
-    {
-      name: "review_rounds",
-      sql: "ALTER TABLE tasks ADD COLUMN review_rounds INTEGER NOT NULL DEFAULT 0",
-    },
-    {
-      name: "review_score",
-      sql: "ALTER TABLE tasks ADD COLUMN review_score INTEGER",
-    },
-    {
-      name: "review_verdict",
-      sql: "ALTER TABLE tasks ADD COLUMN review_verdict TEXT",
-    },
-    {
-      name: "reference_urls",
-      sql: "ALTER TABLE tasks ADD COLUMN reference_urls TEXT",
-    },
-    {
-      name: "attachment_name",
-      sql: "ALTER TABLE tasks ADD COLUMN attachment_name TEXT",
-    },
-    {
-      name: "attachment_mime",
-      sql: "ALTER TABLE tasks ADD COLUMN attachment_mime TEXT",
-    },
-    {
-      name: "finance_summary",
-      sql: "ALTER TABLE tasks ADD COLUMN finance_summary TEXT",
-    },
-    {
-      name: "meeting_agenda",
-      sql: "ALTER TABLE tasks ADD COLUMN meeting_agenda TEXT",
-    },
-  ];
-
   for (const m of migrations) {
     if (!existing.has(m.name)) {
       db.exec(m.sql);
@@ -303,6 +269,9 @@ function getDb(): DatabaseSync {
       target_agent TEXT,
       content TEXT NOT NULL,
       model_used TEXT,
+      proposal_json TEXT,
+      proposal_status TEXT,
+      applied_app_id INTEGER,
       created_at TEXT NOT NULL,
       FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
     );
@@ -311,6 +280,7 @@ function getDb(): DatabaseSync {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       task_id TEXT NOT NULL,
       version INTEGER NOT NULL,
+      version_label TEXT,
       slug TEXT UNIQUE NOT NULL,
       app_name TEXT NOT NULL,
       summary TEXT NOT NULL,
@@ -330,10 +300,107 @@ function getDb(): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at DESC);
   `);
 
-  ensureTaskColumns(db);
+  ensureTableColumns(db, "tasks", [
+    {
+      name: "project_type",
+      sql: "ALTER TABLE tasks ADD COLUMN project_type TEXT NOT NULL DEFAULT 'app'",
+    },
+    {
+      name: "category",
+      sql: "ALTER TABLE tasks ADD COLUMN category TEXT NOT NULL DEFAULT '앱 · 서비스 개발'",
+    },
+    {
+      name: "leader_model",
+      sql: "ALTER TABLE tasks ADD COLUMN leader_model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen'",
+    },
+    {
+      name: "worker_model",
+      sql: "ALTER TABLE tasks ADD COLUMN worker_model TEXT NOT NULL DEFAULT 'gemini-3.5-flash-lite'",
+    },
+    {
+      name: "max_review_rounds",
+      sql: "ALTER TABLE tasks ADD COLUMN max_review_rounds INTEGER NOT NULL DEFAULT 2",
+    },
+    {
+      name: "review_rounds",
+      sql: "ALTER TABLE tasks ADD COLUMN review_rounds INTEGER NOT NULL DEFAULT 0",
+    },
+    {
+      name: "review_score",
+      sql: "ALTER TABLE tasks ADD COLUMN review_score INTEGER",
+    },
+    {
+      name: "review_verdict",
+      sql: "ALTER TABLE tasks ADD COLUMN review_verdict TEXT",
+    },
+    {
+      name: "reference_urls",
+      sql: "ALTER TABLE tasks ADD COLUMN reference_urls TEXT",
+    },
+    {
+      name: "attachment_name",
+      sql: "ALTER TABLE tasks ADD COLUMN attachment_name TEXT",
+    },
+    {
+      name: "attachment_mime",
+      sql: "ALTER TABLE tasks ADD COLUMN attachment_mime TEXT",
+    },
+    {
+      name: "finance_summary",
+      sql: "ALTER TABLE tasks ADD COLUMN finance_summary TEXT",
+    },
+    {
+      name: "meeting_agenda",
+      sql: "ALTER TABLE tasks ADD COLUMN meeting_agenda TEXT",
+    },
+  ]);
+
+  ensureTableColumns(db, "project_messages", [
+    {
+      name: "proposal_json",
+      sql: "ALTER TABLE project_messages ADD COLUMN proposal_json TEXT",
+    },
+    {
+      name: "proposal_status",
+      sql: "ALTER TABLE project_messages ADD COLUMN proposal_status TEXT",
+    },
+    {
+      name: "applied_app_id",
+      sql: "ALTER TABLE project_messages ADD COLUMN applied_app_id INTEGER",
+    },
+  ]);
+
+  ensureTableColumns(db, "generated_apps", [
+    {
+      name: "version_label",
+      sql: "ALTER TABLE generated_apps ADD COLUMN version_label TEXT",
+    },
+  ]);
 
   dbInstance = db;
   return db;
+}
+
+export function computeNextVersionLabel(
+  currentLabel: string | null,
+  bumpType: "patch" | "major"
+): string {
+  if (!currentLabel) {
+    return "v1";
+  }
+
+  const match = currentLabel.trim().match(/^v?(\d+)(?:\.(\d+))?/i);
+  if (!match) {
+    return bumpType === "patch" ? "v1.1" : "v2";
+  }
+
+  const major = Number(match[1]);
+  const minor = match[2] !== undefined ? Number(match[2]) : 0;
+
+  if (bumpType === "patch") {
+    return `v${major}.${minor + 1}`;
+  }
+  return `v${major + 1}`;
 }
 
 function parseReferenceUrls(raw: string | null): string[] {
@@ -345,6 +412,30 @@ function parseReferenceUrls(raw: string | null): string[] {
       : [];
   } catch {
     return [];
+  }
+}
+
+function parseProposal(raw: string | null): AppUpdateProposal | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<AppUpdateProposal>;
+    if (
+      typeof parsed.proposedVersion === "string" &&
+      typeof parsed.title === "string" &&
+      typeof parsed.buildInstruction === "string"
+    ) {
+      return {
+        bumpType: parsed.bumpType === "major" ? "major" : "patch",
+        proposedVersion: parsed.proposedVersion,
+        title: parsed.title,
+        changeSummary:
+          typeof parsed.changeSummary === "string" ? parsed.changeSummary : "",
+        buildInstruction: parsed.buildInstruction,
+      };
+    }
+    return null;
+  } catch {
+    return null;
   }
 }
 
@@ -367,6 +458,9 @@ function mapMessageRow(row: RawMessageRow): ProjectMessageRecord {
     targetAgent: row.target_agent,
     content: row.content,
     modelUsed: row.model_used,
+    proposal: parseProposal(row.proposal_json),
+    proposalStatus: (row.proposal_status as ProposalStatus | null) ?? null,
+    appliedAppId: row.applied_app_id ?? null,
     createdAt: row.created_at,
   };
 }
@@ -376,6 +470,7 @@ function mapAppRow(row: RawAppRow): GeneratedAppRecord {
     id: row.id,
     taskId: row.task_id,
     version: row.version,
+    versionLabel: row.version_label?.trim() || `v${row.version}`,
     slug: row.slug,
     appName: row.app_name,
     summary: row.summary,
@@ -538,7 +633,7 @@ export function getProjectDetail(id: string): ProjectDetailBundle | null {
 
   const appRows = db
     .prepare(
-      "SELECT * FROM generated_apps WHERE task_id = ? ORDER BY version DESC"
+      "SELECT * FROM generated_apps WHERE task_id = ? ORDER BY id DESC"
     )
     .all(id) as unknown as RawAppRow[];
 
@@ -624,13 +719,17 @@ export function addProjectMessage(params: {
   targetAgent?: string | null;
   content: string;
   modelUsed?: string | null;
+  proposal?: AppUpdateProposal | null;
+  proposalStatus?: ProposalStatus | null;
 }): ProjectMessageRecord {
   const db = getDb();
   const now = new Date().toISOString();
   const result = db
     .prepare(
-      `INSERT INTO project_messages (task_id, sender_role, target_agent, content, model_used, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
+      `INSERT INTO project_messages (
+        task_id, sender_role, target_agent, content, model_used,
+        proposal_json, proposal_status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       params.taskId,
@@ -638,6 +737,8 @@ export function addProjectMessage(params: {
       params.targetAgent ?? null,
       params.content,
       params.modelUsed ?? null,
+      params.proposal ? JSON.stringify(params.proposal) : null,
+      params.proposal ? (params.proposalStatus ?? "pending") : null,
       now
     );
 
@@ -651,6 +752,44 @@ export function addProjectMessage(params: {
     .get(Number(result.lastInsertRowid)) as unknown as RawMessageRow;
 
   return mapMessageRow(inserted);
+}
+
+export function getProjectMessage(
+  messageId: number,
+  taskId: string
+): ProjectMessageRecord | null {
+  const db = getDb();
+  const row = db
+    .prepare("SELECT * FROM project_messages WHERE id = ? AND task_id = ?")
+    .get(messageId, taskId) as unknown as RawMessageRow | undefined;
+  return row ? mapMessageRow(row) : null;
+}
+
+export function updateProjectMessageProposal(params: {
+  messageId: number;
+  taskId: string;
+  status: ProposalStatus;
+  appliedAppId?: number | null;
+}): ProjectMessageRecord | null {
+  const db = getDb();
+  const result = db
+    .prepare(
+      `UPDATE project_messages
+       SET proposal_status = ?,
+           applied_app_id = COALESCE(?, applied_app_id)
+       WHERE id = ? AND task_id = ?`
+    )
+    .run(
+      params.status,
+      params.appliedAppId ?? null,
+      params.messageId,
+      params.taskId
+    );
+
+  if (Number(result.changes) === 0) {
+    return null;
+  }
+  return getProjectMessage(params.messageId, params.taskId);
 }
 
 export function listProjectMessages(taskId: string): ProjectMessageRecord[] {
@@ -668,39 +807,58 @@ export function createGeneratedAppVersion(params: {
   htmlCode: string;
   promptUsed: string;
   modelUsed: string;
+  versionLabel?: string;
+  isPublished?: boolean;
 }): GeneratedAppRecord {
   const db = getDb();
   const now = new Date().toISOString();
 
   const existingApps = db
     .prepare(
-      "SELECT version, is_published FROM generated_apps WHERE task_id = ? ORDER BY version DESC"
+      "SELECT version, version_label FROM generated_apps WHERE task_id = ? ORDER BY id DESC"
     )
     .all(params.taskId) as unknown as Array<{
     version: number;
-    is_published: number;
+    version_label: string | null;
   }>;
 
   const nextVersion =
     existingApps.length > 0 ? existingApps[0].version + 1 : 1;
+  const currentLatestLabel =
+    existingApps.length > 0
+      ? existingApps[0].version_label || `v${existingApps[0].version}`
+      : null;
+
+  const resolvedLabel =
+    params.versionLabel?.trim() ||
+    computeNextVersionLabel(currentLatestLabel, "major");
+
   const baseSlug = params.taskId.toLowerCase().replace(/[^a-z0-9-]/g, "");
-  const slug =
-    nextVersion === 1 ? `${baseSlug}-v1` : `${baseSlug}-v${nextVersion}`;
+  const labelSlugPart = resolvedLabel.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  let slug = `${baseSlug}-${labelSlugPart}`;
+  const slugTaken = db
+    .prepare("SELECT 1 FROM generated_apps WHERE slug = ?")
+    .get(slug);
+  if (slugTaken) {
+    slug = `${slug}-${Date.now().toString().slice(-4)}`;
+  }
 
   const result = db
     .prepare(
       `INSERT INTO generated_apps (
-        task_id, version, slug, app_name, summary, html_code,
+        task_id, version, version_label, slug, app_name, summary, html_code,
         is_published, prompt_used, model_used, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       params.taskId,
       nextVersion,
+      resolvedLabel,
       slug,
       params.appName,
       params.summary,
       params.htmlCode,
+      params.isPublished ? 1 : 0,
       params.promptUsed,
       params.modelUsed,
       now,
@@ -721,9 +879,7 @@ export function createGeneratedAppVersion(params: {
 export function listGeneratedApps(taskId: string): GeneratedAppRecord[] {
   const db = getDb();
   const rows = db
-    .prepare(
-      "SELECT * FROM generated_apps WHERE task_id = ? ORDER BY version DESC"
-    )
+    .prepare("SELECT * FROM generated_apps WHERE task_id = ? ORDER BY id DESC")
     .all(taskId) as unknown as RawAppRow[];
   return rows.map(mapAppRow);
 }
@@ -751,14 +907,28 @@ export function setGeneratedAppPublished(
   return mapAppRow(row);
 }
 
+/**
+ * Resolves either an exact version slug (e.g. `task-010-v3-1`) OR a stable project alias
+ * (e.g. `task-010`), always serving the latest published version for stable project links.
+ */
 export function getPublishedAppBySlug(slug: string): GeneratedAppRecord | null {
   const db = getDb();
-  const row = db
+  const exact = db
+    .prepare("SELECT * FROM generated_apps WHERE slug = ? AND is_published = 1")
+    .get(slug) as unknown as RawAppRow | undefined;
+  if (exact) {
+    return mapAppRow(exact);
+  }
+
+  const latestByTask = db
     .prepare(
-      "SELECT * FROM generated_apps WHERE slug = ? AND is_published = 1"
+      `SELECT * FROM generated_apps
+       WHERE LOWER(task_id) = LOWER(?) AND is_published = 1
+       ORDER BY updated_at DESC, id DESC
+       LIMIT 1`
     )
     .get(slug) as unknown as RawAppRow | undefined;
-  return row ? mapAppRow(row) : null;
+  return latestByTask ? mapAppRow(latestByTask) : null;
 }
 
 export function updateTask(

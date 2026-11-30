@@ -105,6 +105,7 @@ export function ProjectDetailWorkspace({
   const [chatAgent, setChatAgent] = useState<AgentRoleName>("총괄 PM AI");
   const [chatModel, setChatModel] = useState<string>("gemini-3.5-flash-lite");
   const [isSendingChat, setIsSendingChat] = useState(false);
+  const [busyProposalId, setBusyProposalId] = useState<number | null>(null);
 
   // App Builder state
   const [appPrompt, setAppPrompt] = useState("");
@@ -375,6 +376,9 @@ export function ProjectDetailWorkspace({
           targetAgent: chatAgent,
           content: trimmed,
           modelUsed: null,
+          proposal: null,
+          proposalStatus: null,
+          appliedAppId: null,
           createdAt: now,
         },
         {
@@ -385,6 +389,9 @@ export function ProjectDetailWorkspace({
           content:
             "미리보기 모드에서는 실제 AI 호출을 하지 않습니다. 대표자 로그인 후 이어서 질문하시면 프로젝트 맥락을 유지하며 무제한 대화를 이어갈 수 있습니다.",
           modelUsed: "preview",
+          proposal: null,
+          proposalStatus: null,
+          appliedAppId: null,
           createdAt: now,
         },
       ]);
@@ -501,7 +508,90 @@ export function ProjectDetailWorkspace({
     }
   }
 
-  const publicAppUrl = activeApp
+  async function handleApproveProposal(
+    messageId: number,
+    publishImmediately: boolean
+  ) {
+    if (!isAuthenticated) return;
+    setActionError(null);
+    setBusyProposalId(messageId);
+    try {
+      const res = await fetch(
+        `/api/workspace/tasks/${task.id}/messages/${messageId}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "approve",
+            publishImmediately,
+            model: appModel,
+          }),
+        }
+      );
+      const data = (await res.json()) as {
+        updatedMessage?: ProjectMessageRecord;
+        confirmationMessage?: ProjectMessageRecord;
+        app?: GeneratedAppRecord;
+        error?: string;
+      };
+      if (!res.ok || !data.updatedMessage || !data.app) {
+        setActionError(data.error ?? "앱 업데이트 승인 적용에 실패했습니다.");
+        return;
+      }
+
+      setMessages((prev) => {
+        const replaced = prev.map((m) =>
+          m.id === data.updatedMessage!.id ? data.updatedMessage! : m
+        );
+        return data.confirmationMessage
+          ? [...replaced, data.confirmationMessage]
+          : replaced;
+      });
+      setApps((prev) => [data.app!, ...prev]);
+      setSelectedAppId(data.app.id);
+    } catch {
+      setActionError("업데이트 승인 처리 중 네트워크 오류가 발생했습니다.");
+    } finally {
+      setBusyProposalId(null);
+    }
+  }
+
+  async function handleDismissProposal(messageId: number) {
+    if (!isAuthenticated) return;
+    setActionError(null);
+    setBusyProposalId(messageId);
+    try {
+      const res = await fetch(
+        `/api/workspace/tasks/${task.id}/messages/${messageId}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "dismiss" }),
+        }
+      );
+      const data = (await res.json()) as {
+        updatedMessage?: ProjectMessageRecord;
+        error?: string;
+      };
+      if (!res.ok || !data.updatedMessage) {
+        setActionError(data.error ?? "제안 보류 처리에 실패했습니다.");
+        return;
+      }
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === data.updatedMessage!.id ? data.updatedMessage! : m
+        )
+      );
+    } catch {
+      setActionError("제안 보류 처리 중 오류가 발생했습니다.");
+    } finally {
+      setBusyProposalId(null);
+    }
+  }
+
+  const stableSlug = task.id.toLowerCase();
+  const stablePublicAppUrl = `https://hideawaylab.kr/apps/${stableSlug}`;
+  const versionPublicAppUrl = activeApp
     ? `https://hideawaylab.kr/apps/${activeApp.slug}`
     : "";
 
@@ -839,7 +929,7 @@ export function ProjectDetailWorkspace({
               <Rocket className="h-3.5 w-3.5" />
               <span>
                 앱 생성 · 라이브 프리뷰
-                {apps.length > 0 ? ` (v${apps[0].version})` : ""}
+                {apps.length > 0 ? ` (${apps[0].versionLabel})` : ""}
               </span>
             </button>
 
@@ -1060,6 +1150,121 @@ export function ProjectDetailWorkspace({
                           </span>
                         </div>
                         <MarkdownRenderer content={msg.content} />
+
+                        {/* Inline App Update Approval Proposal Card */}
+                        {msg.proposal && (
+                          <div className="no-print mt-4 rounded-xl border border-emerald-400/35 bg-gradient-to-br from-emerald-500/12 via-teal-500/[0.06] to-[#0c1014] p-4">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 text-xs font-semibold text-emerald-200">
+                                <Rocket className="h-4 w-4 text-emerald-300" />
+                                <span>
+                                  앱 업데이트 승인 요청 ·{" "}
+                                  <span className="font-mono text-white">
+                                    {msg.proposal.proposedVersion}
+                                  </span>
+                                </span>
+                              </div>
+                              {msg.proposalStatus === "approved" && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-[11px] font-medium text-emerald-200">
+                                  <CheckCircle2 className="h-3.5 w-3.5" />
+                                  승인 · 적용 완료
+                                </span>
+                              )}
+                              {msg.proposalStatus === "dismissed" && (
+                                <span className="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] text-zinc-400">
+                                  보류됨
+                                </span>
+                              )}
+                            </div>
+
+                            <p className="mt-2 text-sm font-semibold text-white">
+                              {msg.proposal.title}
+                            </p>
+                            {msg.proposal.changeSummary && (
+                              <div className="mt-2 rounded-lg border border-white/8 bg-black/35 p-3">
+                                <MarkdownRenderer
+                                  content={msg.proposal.changeSummary}
+                                  compact
+                                />
+                              </div>
+                            )}
+
+                            {msg.proposalStatus === "pending" &&
+                              isAuthenticated && (
+                                <div className="mt-3 flex flex-wrap items-center gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={busyProposalId === msg.id}
+                                    onClick={() =>
+                                      void handleApproveProposal(msg.id, true)
+                                    }
+                                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-60"
+                                  >
+                                    {busyProposalId === msg.id ? (
+                                      <>
+                                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                        <span>
+                                          {msg.proposal.proposedVersion} 빌드 및
+                                          배포 중...
+                                        </span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Rocket className="h-3.5 w-3.5" />
+                                        <span>
+                                          승인 · {msg.proposal.proposedVersion}{" "}
+                                          즉시 라이브 반영
+                                        </span>
+                                      </>
+                                    )}
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    disabled={busyProposalId === msg.id}
+                                    onClick={() =>
+                                      void handleApproveProposal(msg.id, false)
+                                    }
+                                    className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/35 bg-emerald-500/10 px-3.5 py-2 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/20 disabled:opacity-60"
+                                  >
+                                    <CheckCircle2 className="h-3.5 w-3.5" />
+                                    <span>
+                                      승인 · 미리보기만 생성
+                                    </span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    disabled={busyProposalId === msg.id}
+                                    onClick={() =>
+                                      void handleDismissProposal(msg.id)
+                                    }
+                                    className="rounded-xl border border-white/12 px-3 py-2 text-xs text-zinc-400 transition hover:bg-white/5 hover:text-zinc-200 disabled:opacity-60"
+                                  >
+                                    보류
+                                  </button>
+                                </div>
+                              )}
+
+                            {msg.proposalStatus === "approved" && (
+                              <div className="mt-3 flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (msg.appliedAppId) {
+                                      setSelectedAppId(msg.appliedAppId);
+                                    }
+                                    setActiveTab("app");
+                                  }}
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/35 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25"
+                                >
+                                  <Rocket className="h-3.5 w-3.5" />
+                                  <span>적용된 앱 프리뷰 보기 →</span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
                   })
@@ -1219,7 +1424,10 @@ export function ProjectDetailWorkspace({
                         <span>
                           {apps.length === 0
                             ? "이 기획으로 앱 생성 (v1)"
-                            : `수정 반영해 v${apps[0].version + 1} 생성`}
+                            : `수정 반영해 v${(() => {
+                                const m = /^v(\d+)/i.exec(apps[0].versionLabel);
+                                return m ? Number(m[1]) + 1 : apps[0].version + 1;
+                              })()} 생성`}
                         </span>
                       </>
                     )}
@@ -1261,7 +1469,7 @@ export function ProjectDetailWorkspace({
                         <span className="text-sm font-bold text-white">
                           {activeApp.appName}
                         </span>
-                        <div className="flex items-center gap-1">
+                        <div className="flex flex-wrap items-center gap-1">
                           {apps.map((a) => (
                             <button
                               key={a.id}
@@ -1269,11 +1477,12 @@ export function ProjectDetailWorkspace({
                               onClick={() => setSelectedAppId(a.id)}
                               className={`rounded-md px-2 py-0.5 font-mono text-[11px] transition ${
                                 a.id === activeApp.id
-                                  ? "bg-emerald-500 text-zinc-950 font-semibold"
+                                  ? "bg-emerald-500 font-semibold text-zinc-950"
                                   : "bg-white/8 text-zinc-400 hover:text-white"
                               }`}
                             >
-                              v{a.version}
+                              {a.versionLabel}
+                              {a.isPublished ? " · LIVE" : ""}
                             </button>
                           ))}
                         </div>
@@ -1353,49 +1562,65 @@ export function ProjectDetailWorkspace({
                     </div>
                   </div>
 
-                  {/* Live Published Link Bar */}
+                  {/* Live Published Link Bar (Stable Project URL + Version Link) */}
                   {activeApp.isPublished && (
-                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-400/35 bg-emerald-500/10 px-4 py-3 text-xs">
-                      <div className="flex items-center gap-2 text-emerald-200">
-                        <Globe className="h-4 w-4 text-emerald-400" />
-                        <span>외부 공개 주소:</span>
+                    <div className="space-y-2 rounded-xl border border-emerald-400/35 bg-emerald-500/10 px-4 py-3 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex flex-wrap items-center gap-2 text-emerald-200">
+                          <Globe className="h-4 w-4 text-emerald-400" />
+                          <span>고정 대표 공개 주소 (항상 최신 승인본 반영):</span>
+                          <a
+                            href={`/apps/${stableSlug}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="font-mono font-semibold text-white underline underline-offset-2"
+                          >
+                            {stablePublicAppUrl}
+                          </a>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleCopy(stablePublicAppUrl, "appUrl")
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/30 bg-black/30 px-2.5 py-1 text-emerald-200 hover:bg-black/50"
+                          >
+                            {copiedFlag === "appUrl" ? (
+                              <>
+                                <Check className="h-3 w-3" />
+                                <span>복사됨</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                <span>고정 링크 복사</span>
+                              </>
+                            )}
+                          </button>
+                          <a
+                            href={`/apps/${stableSlug}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950 hover:bg-emerald-400"
+                          >
+                            <span>새 탭 열기</span>
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-emerald-200/75">
+                        현재 활성 버전: <code>{activeApp.versionLabel}</code> ·
+                        버전 고정 링크:{" "}
                         <a
                           href={`/apps/${activeApp.slug}`}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="font-mono font-semibold text-white underline underline-offset-2"
+                          className="font-mono underline"
                         >
-                          {publicAppUrl}
+                          {versionPublicAppUrl}
                         </a>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => handleCopy(publicAppUrl, "appUrl")}
-                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/30 bg-black/30 px-2.5 py-1 text-emerald-200 hover:bg-black/50"
-                        >
-                          {copiedFlag === "appUrl" ? (
-                            <>
-                              <Check className="h-3 w-3" />
-                              <span>복사됨</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="h-3 w-3" />
-                              <span>링크 복사</span>
-                            </>
-                          )}
-                        </button>
-                        <a
-                          href={`/apps/${activeApp.slug}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-zinc-950 hover:bg-emerald-400"
-                        >
-                          <span>새 탭 열기</span>
-                          <ExternalLink className="h-3 w-3" />
-                        </a>
-                      </div>
+                      </p>
                     </div>
                   )}
 
