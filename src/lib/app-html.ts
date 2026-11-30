@@ -27,9 +27,46 @@ export interface PreservationAuditResult {
   reasons: string[];
 }
 
-const SAFE_STORAGE_SHIM = `<script>
+export const HL_STORAGE_MESSAGE_TYPE = "hl-storage-sync" as const;
+
+export interface SandboxedStorageBridgeOptions {
+  /** Stable per-project storage namespace (e.g. `hl_app_data:task-010`). */
+  storageNamespace?: string;
+  /** Pre-hydrated localStorage entries read from host browser before iframe boot. */
+  initialLocalStorage?: Record<string, string>;
+  /** Pre-hydrated sessionStorage entries read from host browser before iframe boot. */
+  initialSessionStorage?: Record<string, string>;
+}
+
+export function getAppStorageNamespace(taskId: string): string {
+  const cleanId = taskId.toLowerCase().replace(/[^a-z0-9_-]/g, "");
+  return `hl_app_data:${cleanId || "default"}`;
+}
+
+function serializeSafeInlineJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
+function buildSafeStorageShim(options?: SandboxedStorageBridgeOptions): string {
+  const namespace = options?.storageNamespace ?? "";
+  const initialLocal = options?.initialLocalStorage ?? {};
+  const initialSession = options?.initialSessionStorage ?? {};
+
+  const configJson = serializeSafeInlineJson({
+    type: HL_STORAGE_MESSAGE_TYPE,
+    namespace,
+    localStorage: initialLocal,
+    sessionStorage: initialSession,
+  });
+
+  return `<!-- HL_STORAGE_SHIM_START --><script>
 (function () {
-  var mem = Object.create(null);
+  var cfg = ${configJson};
   function canUseNative(kind) {
     try {
       var s = window[kind];
@@ -41,41 +78,153 @@ const SAFE_STORAGE_SHIM = `<script>
       return null;
     }
   }
+  function notifyHost(kind, op, key, value) {
+    if (!cfg.namespace || !window.parent || window.parent === window) return;
+    try {
+      window.parent.postMessage({
+        type: cfg.type,
+        namespace: cfg.namespace,
+        kind: kind,
+        op: op,
+        key: key,
+        value: value
+      }, "*");
+    } catch (e) {}
+  }
   var nativeLocal = canUseNative("localStorage");
   var nativeSession = canUseNative("sessionStorage");
-  function makeSafeStore(nativeStore) {
-    return {
-      getItem: function (key) {
-        if (nativeStore) {
-          try { return nativeStore.getItem(key); } catch (e) {}
+  function makeSafeStore(kind, nativeStore, initialEntries) {
+    var mem = Object.create(null);
+    if (initialEntries && typeof initialEntries === "object") {
+      var initKeys = Object.keys(initialEntries);
+      for (var i = 0; i < initKeys.length; i++) {
+        var ik = initKeys[i];
+        if (typeof initialEntries[ik] === "string") {
+          mem[ik] = initialEntries[ik];
         }
-        return Object.prototype.hasOwnProperty.call(mem, key) ? mem[key] : null;
+      }
+    }
+    var api = {
+      getItem: function (key) {
+        var k = String(key);
+        if (nativeStore) {
+          try { return nativeStore.getItem(k); } catch (e) {}
+        }
+        return Object.prototype.hasOwnProperty.call(mem, k) ? mem[k] : null;
       },
       setItem: function (key, val) {
+        var k = String(key);
         var str = String(val);
         if (nativeStore) {
-          try { nativeStore.setItem(key, str); return; } catch (e) {}
+          try { nativeStore.setItem(k, str); return; } catch (e) {}
         }
-        mem[key] = str;
+        mem[k] = str;
+        notifyHost(kind, "set", k, str);
       },
       removeItem: function (key) {
+        var k = String(key);
         if (nativeStore) {
-          try { nativeStore.removeItem(key); return; } catch (e) {}
+          try { nativeStore.removeItem(k); return; } catch (e) {}
         }
-        delete mem[key];
+        if (Object.prototype.hasOwnProperty.call(mem, k)) {
+          delete mem[k];
+        }
+        notifyHost(kind, "remove", k, null);
       },
       clear: function () {
         if (nativeStore) {
           try { nativeStore.clear(); return; } catch (e) {}
         }
         mem = Object.create(null);
+        notifyHost(kind, "clear", null, null);
+      },
+      key: function (index) {
+        if (nativeStore) {
+          try { return nativeStore.key(index); } catch (e) {}
+        }
+        var keys = Object.keys(mem);
+        return index >= 0 && index < keys.length ? keys[index] : null;
       }
     };
+    Object.defineProperty(api, "length", {
+      enumerable: false,
+      get: function () {
+        if (nativeStore) {
+          try { return nativeStore.length; } catch (e) {}
+        }
+        return Object.keys(mem).length;
+      }
+    });
+    if (typeof Proxy !== "function") {
+      return api;
+    }
+    return new Proxy(api, {
+      get: function (target, prop) {
+        if (prop in target) {
+          var v = target[prop];
+          return typeof v === "function" ? v.bind(target) : v;
+        }
+        if (typeof prop === "string") {
+          var got = target.getItem(prop);
+          return got === null ? undefined : got;
+        }
+        return undefined;
+      },
+      set: function (target, prop, value) {
+        if (typeof prop === "string" && !(prop in target)) {
+          target.setItem(prop, value);
+          return true;
+        }
+        return true;
+      },
+      deleteProperty: function (target, prop) {
+        if (typeof prop === "string" && !(prop in target)) {
+          target.removeItem(prop);
+        }
+        return true;
+      },
+      has: function (target, prop) {
+        if (prop in target) return true;
+        if (typeof prop === "string") {
+          return target.getItem(prop) !== null;
+        }
+        return false;
+      },
+      ownKeys: function () {
+        if (nativeStore) {
+          try { return Object.keys(nativeStore); } catch (e) {}
+        }
+        return Object.keys(mem);
+      },
+      getOwnPropertyDescriptor: function (target, prop) {
+        if (typeof prop === "string" && target.getItem(prop) !== null) {
+          return { enumerable: true, configurable: true, value: target.getItem(prop) };
+        }
+        return Object.getOwnPropertyDescriptor(target, prop);
+      }
+    });
   }
-  window.__hlLocalStorage = makeSafeStore(nativeLocal);
-  window.__hlSessionStorage = makeSafeStore(nativeSession);
+  window.__hlLocalStorage = makeSafeStore("localStorage", nativeLocal, cfg.localStorage);
+  window.__hlSessionStorage = makeSafeStore("sessionStorage", nativeSession, cfg.sessionStorage);
+  if (!nativeLocal) {
+    try {
+      Object.defineProperty(window, "localStorage", {
+        configurable: true,
+        get: function () { return window.__hlLocalStorage; }
+      });
+    } catch (e) {}
+  }
+  if (!nativeSession) {
+    try {
+      Object.defineProperty(window, "sessionStorage", {
+        configurable: true,
+        get: function () { return window.__hlSessionStorage; }
+      });
+    } catch (e) {}
+  }
 })();
-</script>`;
+</script><!-- HL_STORAGE_SHIM_END -->`;
+}
 
 /**
  * Detects and repairs HTML that was accidentally saved as a raw JSON-escaped string
@@ -204,6 +353,10 @@ export function extractGeneratedHtml(rawOutput: string): ParsedGeneratedHtml {
  */
 export function stripSandboxedShim(html: string): string {
   let cleaned = repairCorruptedHtml(html);
+  cleaned = cleaned.replace(
+    /<!--\s*HL_STORAGE_SHIM_START\s*-->[\s\S]*?<!--\s*HL_STORAGE_SHIM_END\s*-->\s*/gi,
+    ""
+  );
   cleaned = cleaned.replace(
     /<script>\s*\(function\s*\(\)\s*\{[\s\S]*?window\.__hlLocalStorage[\s\S]*?<\/script>\s*/gi,
     ""
@@ -364,40 +517,62 @@ export function auditAppPreservation(params: {
   };
 }
 
+function rewriteStorageIdentifiers(code: string): string {
+  return code
+    .replace(
+      /\b(?:window|globalThis|self)\.localStorage\b/g,
+      "window.__hlLocalStorage"
+    )
+    .replace(/\blocalStorage\b/g, "window.__hlLocalStorage")
+    .replace(
+      /\b(?:window|globalThis|self)\.sessionStorage\b/g,
+      "window.__hlSessionStorage"
+    )
+    .replace(/\bsessionStorage\b/g, "window.__hlSessionStorage");
+}
+
 /**
  * Ensures generated HTML runs cleanly inside an opaque-origin sandboxed iframe
- * (without `allow-same-origin`) by rewriting bare `localStorage`/`sessionStorage`
- * accesses inside `<script>` blocks to our safe fallback shim.
+ * (without `allow-same-origin`) while persisting `localStorage`/`sessionStorage`
+ * through a pre-hydrated + postMessage host storage bridge.
+ * Always strips any older baked-in shim first so previously generated apps inherit
+ * persistent storage automatically without needing regeneration.
  */
-export function prepareSandboxedAppHtml(rawHtml: string): string {
-  let html = repairCorruptedHtml(rawHtml);
-
-  // Avoid double-injecting if already prepared.
-  if (html.includes("window.__hlLocalStorage")) {
-    return html;
-  }
+export function prepareSandboxedAppHtml(
+  rawHtml: string,
+  options?: SandboxedStorageBridgeOptions
+): string {
+  let html = stripSandboxedShim(rawHtml);
 
   html = html.replace(
     /(<script(?![^>]*\bsrc=)[^>]*>)([\s\S]*?)(<\/script>)/gi,
-    (_full, openTag: string, body: string, closeTag: string) => {
-      const safeBody = body
-        .replace(/\bwindow\.localStorage\b/g, "window.__hlLocalStorage")
-        .replace(/\blocalStorage\b/g, "window.__hlLocalStorage")
-        .replace(/\bwindow\.sessionStorage\b/g, "window.__hlSessionStorage")
-        .replace(/\bsessionStorage\b/g, "window.__hlSessionStorage");
-      return `${openTag}${safeBody}${closeTag}`;
-    }
+    (_full, openTag: string, body: string, closeTag: string) =>
+      `${openTag}${rewriteStorageIdentifiers(body)}${closeTag}`
   );
 
+  // Also rewrite inline event handlers like onclick="localStorage.clear()"
+  html = html.replace(
+    /(\bon[a-z]+\s*=\s*")([^"]*\b(?:localStorage|sessionStorage)\b[^"]*)(")/gi,
+    (_full, prefix: string, expr: string, suffix: string) =>
+      `${prefix}${rewriteStorageIdentifiers(expr)}${suffix}`
+  );
+  html = html.replace(
+    /(\bon[a-z]+\s*=\s*')([^']*\b(?:localStorage|sessionStorage)\b[^']*)(')/gi,
+    (_full, prefix: string, expr: string, suffix: string) =>
+      `${prefix}${rewriteStorageIdentifiers(expr)}${suffix}`
+  );
+
+  const shim = buildSafeStorageShim(options);
+
   if (/<head[^>]*>/i.test(html)) {
-    html = html.replace(/<head[^>]*>/i, (match) => `${match}\n${SAFE_STORAGE_SHIM}`);
+    html = html.replace(/<head[^>]*>/i, (match) => `${match}\n${shim}`);
   } else if (/<html[^>]*>/i.test(html)) {
     html = html.replace(
       /<html[^>]*>/i,
-      (match) => `${match}\n<head>${SAFE_STORAGE_SHIM}</head>`
+      (match) => `${match}\n<head>${shim}</head>`
     );
   } else {
-    html = `${SAFE_STORAGE_SHIM}\n${html}`;
+    html = `${shim}\n${html}`;
   }
 
   return html;

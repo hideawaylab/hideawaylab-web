@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Check, Download, Share, X } from "lucide-react";
+import { SandboxedAppFrame } from "./SandboxedAppFrame";
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -10,6 +11,7 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 interface PilotAppShellProps {
+  taskId: string;
   brandName: string;
   appName: string;
   versionLabel: string;
@@ -17,6 +19,7 @@ interface PilotAppShellProps {
 }
 
 export function PilotAppShell({
+  taskId,
   brandName,
   appName,
   versionLabel,
@@ -157,11 +160,11 @@ export function PilotAppShell({
         </div>
       )}
 
-      {/* Isolated sandbox without allow-same-origin so generated JS cannot access host cookies or APIs */}
-      <iframe
+      {/* Isolated sandbox (no allow-same-origin) with persistent host localStorage bridge */}
+      <SandboxedAppFrame
+        taskId={taskId}
         title={appName}
-        srcDoc={htmlCode}
-        sandbox="allow-scripts allow-forms allow-downloads allow-popups"
+        rawHtml={htmlCode}
         className="h-full w-full flex-1 border-0 bg-white"
       />
     </div>

@@ -37,7 +37,8 @@ import {
 import { BrandMark } from "@/components/Navbar";
 import { logoutAction } from "@/app/workspace/actions";
 import { MarkdownRenderer } from "./MarkdownRenderer";
-import { prepareSandboxedAppHtml } from "@/lib/app-html";
+import { SandboxedAppFrame } from "@/components/apps/SandboxedAppFrame";
+import { stripSandboxedShim } from "@/lib/app-html";
 import type {
   AgentRoleName,
   GeneratedAppRecord,
@@ -197,7 +198,7 @@ export function ProjectDetailWorkspace({
   }
 
   function handleDownloadAppHtml(app: GeneratedAppRecord) {
-    const blob = new Blob([prepareSandboxedAppHtml(app.htmlCode)], {
+    const blob = new Blob([stripSandboxedShim(app.htmlCode)], {
       type: "text/html;charset=utf-8",
     });
     const url = URL.createObjectURL(blob);
@@ -1697,18 +1698,18 @@ export function ProjectDetailWorkspace({
                     </div>
                   )}
 
-                  {/* Isolated Live Sandbox Iframe or HTML Code */}
+                  {/* Isolated Live Sandbox Iframe (with persistent storage bridge) or HTML Code */}
                   {showHtmlSource ? (
                     <pre className="max-h-[640px] overflow-auto rounded-2xl border border-white/10 bg-black/70 p-4 font-mono text-xs text-emerald-200">
-                      <code>{prepareSandboxedAppHtml(activeApp.htmlCode)}</code>
+                      <code>{stripSandboxedShim(activeApp.htmlCode)}</code>
                     </pre>
                   ) : (
                     <div className="flex justify-center rounded-2xl border border-white/10 bg-[#07080a] p-3">
-                      <iframe
+                      <SandboxedAppFrame
                         key={`${activeApp.id}-${appViewport}`}
+                        taskId={task.id}
                         title={activeApp.appName}
-                        srcDoc={prepareSandboxedAppHtml(activeApp.htmlCode)}
-                        sandbox="allow-scripts allow-forms allow-downloads allow-popups"
+                        rawHtml={activeApp.htmlCode}
                         className={`h-[640px] rounded-xl border border-white/10 bg-white transition-all ${
                           appViewport === "mobile" ? "w-[390px]" : "w-full"
                         }`}

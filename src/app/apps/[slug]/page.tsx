@@ -1,7 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { notFound } from "next/navigation";
 import { getPublishedAppBySlug } from "@/lib/db";
-import { prepareSandboxedAppHtml } from "@/lib/app-html";
 import { siteConfig } from "@/config/site";
 import { PilotAppShell } from "@/components/apps/PilotAppShell";
 
@@ -57,10 +56,11 @@ export default async function PublicPilotAppPage({
 
   return (
     <PilotAppShell
+      taskId={app.taskId}
       brandName={siteConfig.brand.nameEn}
       appName={app.appName}
       versionLabel={app.versionLabel}
-      htmlCode={prepareSandboxedAppHtml(app.htmlCode)}
+      htmlCode={app.htmlCode}
     />
   );
 }
