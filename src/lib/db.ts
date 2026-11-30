@@ -84,6 +84,7 @@ export interface GeneratedAppRecord {
   slug: string;
   appName: string;
   summary: string;
+  featureManifest: string[];
   htmlCode: string;
   isPublished: boolean;
   promptUsed: string;
@@ -185,6 +186,7 @@ interface RawAppRow {
   slug: string;
   app_name: string;
   summary: string;
+  feature_manifest: string | null;
   html_code: string;
   is_published: number;
   prompt_used: string;
@@ -284,6 +286,7 @@ function getDb(): DatabaseSync {
       slug TEXT UNIQUE NOT NULL,
       app_name TEXT NOT NULL,
       summary TEXT NOT NULL,
+      feature_manifest TEXT,
       html_code TEXT NOT NULL,
       is_published INTEGER NOT NULL DEFAULT 0,
       prompt_used TEXT NOT NULL,
@@ -375,6 +378,10 @@ function getDb(): DatabaseSync {
       name: "version_label",
       sql: "ALTER TABLE generated_apps ADD COLUMN version_label TEXT",
     },
+    {
+      name: "feature_manifest",
+      sql: "ALTER TABLE generated_apps ADD COLUMN feature_manifest TEXT",
+    },
   ]);
 
   dbInstance = db;
@@ -465,6 +472,21 @@ function mapMessageRow(row: RawMessageRow): ProjectMessageRecord {
   };
 }
 
+function parseFeatureManifest(raw: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter(
+        (v): v is string => typeof v === "string" && v.trim().length > 0
+      );
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
 function mapAppRow(row: RawAppRow): GeneratedAppRecord {
   return {
     id: row.id,
@@ -474,6 +496,7 @@ function mapAppRow(row: RawAppRow): GeneratedAppRecord {
     slug: row.slug,
     appName: row.app_name,
     summary: row.summary,
+    featureManifest: parseFeatureManifest(row.feature_manifest),
     htmlCode: row.html_code,
     isPublished: row.is_published === 1,
     promptUsed: row.prompt_used,
@@ -804,6 +827,7 @@ export function createGeneratedAppVersion(params: {
   taskId: string;
   appName: string;
   summary: string;
+  featureManifest?: string[];
   htmlCode: string;
   promptUsed: string;
   modelUsed: string;
@@ -843,12 +867,17 @@ export function createGeneratedAppVersion(params: {
     slug = `${slug}-${Date.now().toString().slice(-4)}`;
   }
 
+  const manifestJson =
+    params.featureManifest && params.featureManifest.length > 0
+      ? JSON.stringify(params.featureManifest)
+      : null;
+
   const result = db
     .prepare(
       `INSERT INTO generated_apps (
-        task_id, version, version_label, slug, app_name, summary, html_code,
+        task_id, version, version_label, slug, app_name, summary, feature_manifest, html_code,
         is_published, prompt_used, model_used, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       params.taskId,
@@ -857,6 +886,7 @@ export function createGeneratedAppVersion(params: {
       slug,
       params.appName,
       params.summary,
+      manifestJson,
       params.htmlCode,
       params.isPublished ? 1 : 0,
       params.promptUsed,

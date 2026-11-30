@@ -22,9 +22,14 @@ import {
 } from "./db";
 import { fetchReferenceUrls } from "./web-tools";
 import {
+  auditAppPreservation,
   extractGeneratedHtml,
+  extractHtmlStructureFingerprint,
   isBrokenOrTruncatedHtml,
+  mergeFeatureLists,
   prepareSandboxedAppHtml,
+  stripSandboxedShim,
+  type PreservationAuditResult,
 } from "./app-html";
 
 export const ALLOWED_LEADER_MODELS: readonly LeaderModelId[] = [
@@ -1248,8 +1253,12 @@ export async function reviseTaskWithFeedback(
       ai,
       {
         model: task.leaderModel,
-        system_instruction:
-          "당신은 하이드어웨이 랩의 총괄 PM AI입니다. 대표자(신정우)의 직접 수정 지시를 정확히 반영해 기존 보고서를 보완한 수정 최종 보고서를 마크다운 서식으로 작성하세요. 맨 위에 '반영된 수정 사항 요약'을 먼저 적어주세요.",
+        system_instruction: [
+          "당신은 하이드어웨이 랩의 총괄 PM AI입니다.",
+          "대표자(신정우)의 직접 수정 지시를 반영해 기존 보고서를 보완한 수정 최종 보고서를 마크다운 서식으로 작성하세요.",
+          "강제 보존 원칙: 대표자가 명시적으로 삭제를 지시한 항목을 제외하고, 기존 보고서에 확정된 기획·기능·업데이트 이력·수치는 절대 누락하거나 임의로 줄이지 말고 100% 유지한 상태에서 새로운 수정·추가 내용만 누적 반영하세요.",
+          "맨 위에 '반영된 수정 사항 요약'을 먼저 적어주세요.",
+        ].join("\n"),
         input: [
           `프로젝트 유형: ${task.projectType === "general" ? "일반 프로젝트 · 질문" : "수익화 앱 · 웹서비스 (0원 파일럿 우선)"}`,
           `원본 업무 지시:\n${task.directive}`,
@@ -1299,6 +1308,49 @@ interface FollowUpStructuredResponse {
 }
 
 /**
+ * Builds a chronological update ledger & cumulative feature checklist across ALL generated versions
+ * of a project so neither follow-up chat AI nor the App Builder ever forgets earlier work.
+ */
+function buildCumulativeAppHistoryContext(apps: GeneratedAppRecord[]): {
+  historyText: string;
+  cumulativeFeatures: string[];
+} {
+  if (apps.length === 0) {
+    return { historyText: "", cumulativeFeatures: [] };
+  }
+
+  const chronological = [...apps].reverse();
+  const historyLines = chronological.map((app) => {
+    const promptSnippet = app.promptUsed.replace(/\s+/g, " ").trim().slice(0, 260);
+    const summarySnippet = app.summary.replace(/\s+/g, " ").trim().slice(0, 220);
+    const featureNote =
+      app.featureManifest.length > 0
+        ? ` | 누적 기능(${app.featureManifest.length}개): ${app.featureManifest.slice(0, 10).join(", ")}`
+        : "";
+    return `- [${app.versionLabel}${app.isPublished ? " · LIVE" : ""}] 요약: ${summarySnippet} | 반영 지시: ${promptSnippet}${featureNote}`;
+  });
+
+  let cumulativeFeatures: string[] = [];
+  for (const app of chronological) {
+    if (app.featureManifest.length > 0) {
+      cumulativeFeatures = mergeFeatureLists(
+        cumulativeFeatures,
+        app.featureManifest
+      );
+    } else if (app.summary.trim().length > 0) {
+      cumulativeFeatures = mergeFeatureLists(cumulativeFeatures, [
+        `${app.versionLabel}: ${app.summary.trim().slice(0, 72)}`,
+      ]);
+    }
+  }
+
+  return {
+    historyText: historyLines.join("\n"),
+    cumulativeFeatures,
+  };
+}
+
+/**
  * Continuous follow-up conversation inside a project (persisted to `project_messages`).
  * When a chat turn requires an app patch/update (e.g. v3 -> v3.1), returns a structured
  * approval proposal instead of telling the CEO to copy-paste HTML manually.
@@ -1328,6 +1380,7 @@ export async function sendProjectFollowUp(params: {
   const apps = listGeneratedApps(params.taskId);
   const latestApp = apps[0] ?? null;
   const currentVersionLabel = latestApp?.versionLabel ?? null;
+  const cumulativeHistory = buildCumulativeAppHistoryContext(apps);
 
   const isLeaderRole =
     params.targetAgent === "총괄 PM AI" ||
@@ -1382,7 +1435,8 @@ export async function sendProjectFollowUp(params: {
         "2. 절대 대표님께 'HTML 코드를 복사해서 붙여넣으세요' 또는 '토글을 껐다 켜세요' 같은 수동 작업 지시를 하지 마세요! 거짓 코드를 채팅에 길게 붙여넣지도 마세요.",
         `3. 대화 중 앱의 기능 추가, 버그 수정, UI 개선, 설정 변경 등 실제 앱 업데이트가 필요하다고 판단되면 반드시 JSON의 \`needsAppUpdate\`를 \`true\`로 설정하세요. 사소한 패치/개선이면 \`bumpType: "patch"\` (${nextPatchPreview}), 큰 구조 변경이면 \`bumpType: "major"\` (${nextMajorPreview})로 지정하고, \`reply\` 마지막에 '아래 승인 버튼을 눌러 ${nextPatchPreview}(또는 ${nextMajorPreview}) 업데이트를 바로 반영할까요?'라고 정중히 여쭤보세요.`,
         "4. 단순 질의응답이나 정보 질문(앱 코드 수정이 필요 없는 경우)이면 `needsAppUpdate: false`로 설정하세요.",
-        "5. 한국어 존댓말과 깔끔한 마크다운 서식으로 답하세요.",
+        "5. [전역 보존 강제 규칙] `needsAppUpdate: true`로 `buildInstruction`을 작성할 때는 반드시 (a) 대표자가 명시적으로 삭제를 지시한 항목을 제외하고 이전 버전들(v1~최신)의 모든 기존 기능·탭·UI·데이터·로직을 100% 그대로 유지할 것, (b) 이번에 새롭게 추가하거나 수정할 구체적인 변경 사항을 함께 명확히 기술하세요.",
+        "6. 한국어 존댓말과 깔끔한 마크다운 서식으로 답하세요.",
       ].join("\n"),
       input: [
         `[프로젝트 정보] ${task.id} · ${task.title} (${task.category})`,
@@ -1396,6 +1450,12 @@ export async function sendProjectFollowUp(params: {
         latestApp
           ? `\n[현재 앱 상태] 최신 버전: ${latestApp.versionLabel} (${latestApp.appName}) / 공개 배포 상태: ${latestApp.isPublished ? `공개 중 (고정 주소: https://hideawaylab.kr/apps/${task.id.toLowerCase()})` : "미공개"} / 요약: ${latestApp.summary}`
           : "\n[현재 앱 상태] 아직 생성된 웹앱 버전 없음",
+        cumulativeHistory.historyText
+          ? `\n[지금까지의 누적 앱 업데이트 이력 — 추후 업데이트 시 절대 누락 금지]\n${cumulativeHistory.historyText}`
+          : "",
+        cumulativeHistory.cumulativeFeatures.length > 0
+          ? `\n[필수 보존 누적 기능 목록]\n${cumulativeHistory.cumulativeFeatures.map((f) => `- ${f}`).join("\n")}`
+          : "",
         `\n[지금까지의 연속 대화 기록]\n${historyBlock}`,
         `\n위 맥락을 바탕으로 대표자의 최신 요청("${params.content}")에 이어서 답변하세요.`,
       ]
@@ -1486,10 +1546,29 @@ export async function sendProjectFollowUp(params: {
   return { userMessage, aiMessage };
 }
 
+const PREV_HTML_MAX_CHARS = 120_000;
+
+function formatPreservationAuditNote(
+  audit: PreservationAuditResult | null,
+  recovered: boolean
+): string {
+  if (!audit) return "신규 최초 생성 (이전 버전 없음)";
+  const pctLen = Math.round(audit.lengthRatio * 100);
+  const pctFn = Math.round(audit.retainedFunctionRatio * 100);
+  const pctId = Math.round(audit.retainedIdRatio * 100);
+  const prefix = recovered
+    ? "자동 누락 복구 가드 발동 후 재병합"
+    : audit.passed
+      ? "통과"
+      : "경고(일부 요소 변경됨)";
+  return `${prefix} · 코드 유지율 ${pctLen}%, 기존 함수 ${pctFn}%, 기존 UI ID ${pctId}%`;
+}
+
 /**
  * Built-in Hideaway App Builder: generates or refines a complete single-file interactive HTML web app.
- * Outputs raw HTML directly (avoiding JSON-escaping corruption or truncation on long HTML/JS payloads)
- * and rewrites storage calls for strict sandboxed iframe compatibility.
+ * Enforces project-wide additive preservation: passes the full previous HTML (untruncated),
+ * cumulative version history & feature manifest, strict non-omission rules, and runs a
+ * deterministic post-build preservation audit with automatic merge-recovery retry if features were dropped.
  */
 export async function generateOrRefinePilotApp(params: {
   taskId: string;
@@ -1513,56 +1592,107 @@ export async function generateOrRefinePilotApp(params: {
     !isBrokenOrTruncatedHtml(candidatePrev.htmlCode)
       ? candidatePrev
       : null;
-  const recentMessages = listProjectMessages(params.taskId).slice(-6);
+  const recentMessages = listProjectMessages(params.taskId).slice(-8);
+  const cumulativeHistory = latestApp
+    ? buildCumulativeAppHistoryContext(existingApps)
+    : { historyText: "", cumulativeFeatures: [] };
+
+  const prevCleanHtml = latestApp
+    ? stripSandboxedShim(latestApp.htmlCode)
+    : null;
+  const prevFingerprint = prevCleanHtml
+    ? extractHtmlStructureFingerprint(prevCleanHtml)
+    : null;
 
   const requestedModel = params.modelOverride || task.workerModel;
   const ai = getClient();
+
+  const preservationSystemRules = latestApp
+    ? [
+        "",
+        "=== [최우선 강제 조건: 기존 업데이트 이력 및 기능 100% 보존 규칙] ===",
+        "A. 이 작업은 백지에서 새로 만드는 것이 아니라, 아래 [이전 버전 전체 HTML 소스코드] 위에 새 요구사항을 **누적 추가·개선(Additive Update)**하는 작업입니다.",
+        "B. 대표자가 이번 지시에서 명시적으로 '삭제/제거해 달라'고 요청한 항목을 제외하고, 이전 버전들(v1~최신)에 존재하던 모든 탭, 화면 섹션, 버튼, 모달, 입력 폼, 타이머, 데이터 구조, CSS 스타일, JavaScript 함수 및 이벤트 핸들러를 단 하나도 누락하지 말고 100% 그대로 유지하세요.",
+        "C. 절대로 `// ... 기존 코드 동일 ...`, `<!-- 이하 생략 -->`, `/* 나머지 기존 함수 유지 */` 같은 생략 주석을 쓰지 마세요. 파일 전체의 처음(`<!DOCTYPE html>`)부터 끝(`</html>`)까지 실행 가능한 전체 코드를 빠짐없이 출력하세요.",
+        "D. 새 기능을 넣기 위해 기존 기능을 축약·단순화·제거하면 즉시 품질 검증 실패로 처리됩니다. 기존 코드를 그대로 보존한 상태에서 새 기능과 수정사항만 자연스럽게 결합하세요.",
+      ]
+    : [];
+
+  const systemInstruction = [
+    "당신은 하이드어웨이 랩의 수석 풀스택 웹앱 개발 AI입니다.",
+    "대표자의 프로젝트 기획과 요청을 바탕으로, 브라우저에서 즉시 실행 가능한 완성도 높은 **단일 파일 HTML5 웹앱**을 작성하세요.",
+    "",
+    "출력 형식 (반드시 이 형식만 출력, 마크다운 설명문 금지):",
+    "<!-- APP_NAME: 20자 이내 짧은 앱 이름 -->",
+    "<!-- APP_SUMMARY: 이번 버전에서 구현·개선된 핵심 기능 1~2줄 요약 (기존 기능 유지 + 신규 추가 내용 명시) -->",
+    "<!-- APP_FEATURES: 이 앱에 누적 구현된 모든 핵심 기능을 | 로 구분해 전부 나열 (예: 웹 레시피 검색 | 단계별 타이머 | 나만의 레시피 저장 | 음성 안내) -->",
+    "<!DOCTYPE html>",
+    '<html lang="ko">',
+    "... (완전한 HTML, CSS, JavaScript 전체 코드 — 생략 절대 금지) ...",
+    "</html>",
+    "",
+    "필수 구현 규칙:",
+    '1. `<script src="https://cdn.tailwindcss.com"></script>`와 함께, CDN이 느리거나 막혀도 예쁘게 보이도록 `<style>` 안에 기본 레이아웃·버튼·카드 스타일을 반드시 포함하세요.',
+    "2. 모든 버튼, 입력 폼, 목록 추가/수정/삭제, 필터, 계산/통계, CSV/JSON 내보내기 등이 순수 바닐라 JavaScript로 100% 실제 동작하게 만드세요. 동작하지 않는 가짜 버튼이나 '준비 중' 영역을 남기지 마세요.",
+    "3. 처음 열자마자 사용자가 앱의 기능을 체감할 수 있도록 현실적인 한국어 샘플 데이터 2~3개를 기본값으로 넣어두세요.",
+    "4. 반드시 `</html>`로 문서가 완전히 닫히는 완전한 코드를 작성하세요.",
+    ...preservationSystemRules,
+  ].join("\n");
+
+  const structuralInventoryBlock =
+    latestApp && prevFingerprint
+      ? [
+          `\n[이전 버전(${latestApp.versionLabel}) 필수 보존 구조 인벤토리 — 명시적 삭제 지시 없는 한 유지]`,
+          prevFingerprint.interactiveLabels.length > 0
+            ? `- 기존 버튼/탭 라벨: ${prevFingerprint.interactiveLabels.slice(0, 35).join(" | ")}`
+            : "",
+          prevFingerprint.functionNames.length > 0
+            ? `- 기존 JavaScript 함수(${prevFingerprint.functionNames.length}개): ${prevFingerprint.functionNames.slice(0, 45).join(", ")}`
+            : "",
+          prevFingerprint.domIds.length > 0
+            ? `- 기존 주요 DOM ID(${prevFingerprint.domIds.length}개): ${prevFingerprint.domIds.slice(0, 45).join(", ")}`
+            : "",
+        ]
+          .filter(Boolean)
+          .join("\n")
+      : "";
 
   const res = await callGeminiWithFallback(
     ai,
     {
       model: requestedModel,
-      system_instruction: [
-        "당신은 하이드어웨이 랩의 수석 풀스택 웹앱 개발 AI입니다.",
-        "대표자의 프로젝트 기획과 요청을 바탕으로, 브라우저에서 즉시 실행 가능한 완성도 높은 **단일 파일 HTML5 웹앱**을 작성하세요.",
-        "",
-        "출력 형식 (반드시 이 형식만 출력, 마크다운 설명문 금지):",
-        "<!-- APP_NAME: 20자 이내 짧은 앱 이름 -->",
-        "<!-- APP_SUMMARY: 이번 버전에서 구현·개선된 핵심 기능 1~2줄 요약 -->",
-        "<!DOCTYPE html>",
-        "<html lang=\"ko\">",
-        "... (완전한 HTML, CSS, JavaScript 전체 코드) ...",
-        "</html>",
-        "",
-        "필수 구현 규칙:",
-        "1. `<script src=\"https://cdn.tailwindcss.com\"></script>`와 함께, CDN이 느리거나 막혀도 예쁘게 보이도록 `<style>` 안에 기본 레이아웃·버튼·카드 스타일을 반드시 포함하세요.",
-        "2. 모든 버튼, 입력 폼, 목록 추가/수정/삭제, 필터, 계산/통계, CSV/JSON 내보내기 등이 순수 바닐라 JavaScript로 100% 실제 동작하게 만드세요. 동작하지 않는 가짜 버튼이나 '준비 중' 영역을 남기지 마세요.",
-        "3. 처음 열자마자 사용자가 앱의 기능을 체감할 수 있도록 현실적인 한국어 샘플 데이터 2~3개를 기본값으로 넣어두세요.",
-        "4. 반드시 `</html>`로 문서가 완전히 닫히도록 간결하고 군더더기 없는 코드로 작성하세요.",
-      ].join("\n"),
+      system_instruction: systemInstruction,
       input: [
         `[프로젝트 제목] ${task.title}`,
         `[원본 지시]\n${task.directive}`,
         task.finalReport
           ? `\n[기획·보고서 내용]\n${task.finalReport.slice(0, 4500)}`
           : "",
+        cumulativeHistory.historyText
+          ? `\n[지금까지의 전체 버전 누적 업데이트 이력 — 모든 이전 작업 기록을 유지해야 함]\n${cumulativeHistory.historyText}`
+          : "",
+        cumulativeHistory.cumulativeFeatures.length > 0
+          ? `\n[절대 누락 금지: 누적 구현 기능 체크리스트]\n${cumulativeHistory.cumulativeFeatures.map((f) => `- ${f}`).join("\n")}`
+          : "",
+        structuralInventoryBlock,
         recentMessages.length > 0
           ? `\n[최근 대표자 추가 대화]\n${recentMessages.map((m) => `[${m.senderRole}] ${m.content}`).join("\n")}`
           : "",
-        latestApp
-          ? `\n[이전 버전(${latestApp.versionLabel}) HTML 코드 — 아래 새 요청사항을 반영해 개선하세요]\n${latestApp.htmlCode.slice(0, 14000)}`
+        latestApp && prevCleanHtml
+          ? `\n[이전 버전(${latestApp.versionLabel}) 전체 HTML 소스코드 (${prevCleanHtml.length.toLocaleString()}자) — 이 코드를 기반으로 기존 기능을 100% 유지하면서 아래 새 요청사항을 누적 반영하세요]\n${prevCleanHtml.slice(0, PREV_HTML_MAX_CHARS)}`
           : "",
-        `\n[이번 앱 생성/수정 지시]\n${params.prompt}`,
+        `\n[이번 앱 생성/추가 업데이트 지시]\n${params.prompt}`,
       ]
         .filter(Boolean)
         .join("\n"),
-      max_output_tokens: 16384,
+      max_output_tokens: 32768,
     },
     task.id
   );
 
-  const parsed = extractGeneratedHtml(res.outputText);
-  const rawHtml = parsed.htmlCode;
+  let usedModel = res.usedModel;
+  let parsed = extractGeneratedHtml(res.outputText);
+  let rawHtml = parsed.htmlCode;
 
   if (
     !rawHtml ||
@@ -1574,28 +1704,131 @@ export async function generateOrRefinePilotApp(params: {
     );
   }
 
+  // Deterministic Preservation Guard + Automatic 1-shot Merge-Recovery Retry
+  let finalAudit: PreservationAuditResult | null = null;
+  let recoveryTriggered = false;
+
+  if (latestApp && prevCleanHtml) {
+    finalAudit = auditAppPreservation({
+      prevHtml: prevCleanHtml,
+      nextHtml: rawHtml,
+      prompt: params.prompt,
+    });
+
+    if (!finalAudit.passed) {
+      recoveryTriggered = true;
+      const recoveryRes = await callGeminiWithFallback(
+        ai,
+        {
+          model: requestedModel,
+          system_instruction: [
+            systemInstruction,
+            "",
+            "=== [긴급 자동 복구 지시: 기존 기능 누락 감지됨] ===",
+            "방금 생성한 새 버전 코드에서 이전 버전의 기존 기능·함수·UI 요소가 누락되었거나 생략 주석이 발견되었습니다.",
+            "아래 [이전 버전 전체 HTML]의 모든 기존 기능·UI·JS 함수를 100% 복원한 뒤, [이번 새 업데이트 시안]의 신규 기능까지 빠짐없이 하나로 병합한 완전한 단일 HTML5 파일을 다시 출력하세요.",
+            "어떠한 생략 주석도 절대 금지하며, 누락 목록에 적힌 기존 기능·함수·UI를 모두 되살려야 합니다.",
+          ].join("\n"),
+          input: [
+            `[누락 검증 실패 사유]\n${finalAudit.reasons.map((r) => `- ${r}`).join("\n")}`,
+            finalAudit.missingFunctions.length > 0
+              ? `\n[반드시 복원해야 할 누락 JS 함수]\n${finalAudit.missingFunctions.slice(0, 40).join(", ")}`
+              : "",
+            finalAudit.missingIds.length > 0
+              ? `\n[반드시 복원해야 할 누락 UI ID]\n${finalAudit.missingIds.slice(0, 40).join(", ")}`
+              : "",
+            finalAudit.missingLabels.length > 0
+              ? `\n[반드시 복원해야 할 누락 버튼/탭]\n${finalAudit.missingLabels.slice(0, 30).join(" | ")}`
+              : "",
+            `\n[원래 이번 업데이트 지시]\n${params.prompt}`,
+            `\n[이전 버전(${latestApp.versionLabel}) 전체 HTML — 이 코드의 기존 기능을 100% 보존할 것]\n${prevCleanHtml.slice(0, PREV_HTML_MAX_CHARS)}`,
+            `\n[방금 생성된 새 버전 시안 — 여기서 새로 추가된 기능/개선점을 뽑아 위 기존 코드에 병합할 것]\n${stripSandboxedShim(rawHtml).slice(0, PREV_HTML_MAX_CHARS)}`,
+          ]
+            .filter(Boolean)
+            .join("\n"),
+          max_output_tokens: 32768,
+        },
+        task.id
+      );
+
+      const recoveredParsed = extractGeneratedHtml(recoveryRes.outputText);
+      const recoveredHtml = recoveredParsed.htmlCode;
+      if (
+        recoveredHtml &&
+        recoveredHtml.toLowerCase().includes("<html") &&
+        recoveredHtml.toLowerCase().includes("</html>")
+      ) {
+        const recoveredAudit = auditAppPreservation({
+          prevHtml: prevCleanHtml,
+          nextHtml: recoveredHtml,
+          prompt: params.prompt,
+        });
+
+        const improvedScore =
+          (recoveredAudit.passed && !finalAudit.passed) ||
+          (!recoveredAudit.hasOmissionPlaceholders &&
+            finalAudit.hasOmissionPlaceholders) ||
+          recoveredAudit.retainedFunctionRatio + recoveredAudit.retainedIdRatio >=
+            finalAudit.retainedFunctionRatio + finalAudit.retainedIdRatio;
+
+        if (improvedScore) {
+          parsed = recoveredParsed;
+          rawHtml = recoveredHtml;
+          finalAudit = recoveredAudit;
+          usedModel = recoveryRes.usedModel;
+        }
+      }
+    }
+  }
+
   const safeHtml = prepareSandboxedAppHtml(rawHtml);
   const appName = parsed.appName || latestApp?.appName || task.title.slice(0, 20);
   const summary =
     parsed.summary ||
     "프로젝트 기획을 바탕으로 즉시 실행 가능한 파일럿 웹앱을 생성했습니다.";
 
+  const nextFeatureManifest = latestApp
+    ? mergeFeatureLists(
+        cumulativeHistory.cumulativeFeatures,
+        parsed.features.length > 0 ? parsed.features : [summary.slice(0, 72)]
+      )
+    : parsed.features.length > 0
+      ? parsed.features
+      : [summary.slice(0, 72)];
+
   const savedApp = createGeneratedAppVersion({
     taskId: task.id,
     appName,
     summary,
+    featureManifest: nextFeatureManifest,
     htmlCode: safeHtml,
     promptUsed: params.prompt,
-    modelUsed: res.usedModel,
+    modelUsed: usedModel,
     versionLabel: params.versionLabel,
     isPublished: params.autoPublish === true,
   });
 
+  const preservationNote = formatPreservationAuditNote(
+    finalAudit,
+    recoveryTriggered
+  );
+
   addAgentLog({
     taskId: task.id,
     agentRole: "개발 AI",
-    stepTitle: `파일럿 앱 ${savedApp.versionLabel} ${savedApp.isPublished ? "생성 및 즉시 라이브 배포" : "생성 완료"} (${res.usedModel})`,
-    content: `**앱 이름**: ${savedApp.appName}\n**버전**: ${savedApp.versionLabel}\n**요약**: ${savedApp.summary}\n**고정 공개 주소**: \`/apps/${task.id.toLowerCase()}\``,
+    stepTitle: `파일럿 앱 ${savedApp.versionLabel} ${savedApp.isPublished ? "생성 및 즉시 라이브 배포" : "생성 완료"} (${usedModel})`,
+    content: [
+      `**앱 이름**: ${savedApp.appName}`,
+      `**버전**: ${savedApp.versionLabel}`,
+      `**요약**: ${savedApp.summary}`,
+      `**기존 기능 보존 검증**: ${preservationNote}`,
+      savedApp.featureManifest.length > 0
+        ? `**누적 구현 기능 (${savedApp.featureManifest.length}개)**: ${savedApp.featureManifest.join(" · ")}`
+        : "",
+      `**고정 공개 주소**: \`/apps/${task.id.toLowerCase()}\``,
+    ]
+      .filter(Boolean)
+      .join("\n"),
   });
 
   return savedApp;

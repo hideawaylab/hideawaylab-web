@@ -1365,10 +1365,19 @@ export function ProjectDetailWorkspace({
                 className="no-print space-y-3 rounded-2xl border border-emerald-400/25 bg-gradient-to-br from-emerald-500/[0.08] to-[#0d1015] p-5"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
-                    <Rocket className="h-4 w-4" />
-                    <span>
-                      HIDEAWAY APP BUILDER · 0원 파일럿 웹앱 즉시 생성 &amp; 공개
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+                      <Rocket className="h-4 w-4" />
+                      <span>
+                        HIDEAWAY APP BUILDER · 0원 파일럿 웹앱 즉시 생성 &amp; 공개
+                      </span>
+                    </div>
+                    <span
+                      className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-200"
+                      title="모든 프로젝트 업데이트 시 이전 버전 전체 코드와 누적 기능 이력을 100% 유지하며 누락 감지 시 자동 복구합니다."
+                    >
+                      <ShieldCheck className="h-3 w-3" />
+                      <span>기존 기능·이력 자동 보존 강제 ON</span>
                     </span>
                   </div>
                   <label className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-black/40 px-2.5 py-1 text-xs text-zinc-400">
@@ -1445,6 +1454,70 @@ export function ProjectDetailWorkspace({
                     </button>
                   )}
                 </div>
+
+                {apps.length > 0 && (
+                  <details className="rounded-xl border border-white/10 bg-black/35 px-3.5 py-2.5 text-xs text-zinc-300">
+                    <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-emerald-200/90">
+                      <span className="inline-flex items-center gap-1.5">
+                        <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                        <span>
+                          누적 업데이트 이력 {apps.length}개 버전 자동 보존 중 (
+                          {[...apps]
+                            .reverse()
+                            .map((a) => a.versionLabel)
+                            .join(" → ")}
+                          )
+                        </span>
+                      </span>
+                      <span className="text-zinc-500">
+                        펼쳐서 보존 이력 보기 ▾
+                      </span>
+                    </summary>
+                    <div className="mt-2.5 space-y-2 border-t border-white/10 pt-2.5">
+                      {apps[0].featureManifest.length > 0 && (
+                        <div>
+                          <p className="mb-1.5 text-[11px] font-semibold text-zinc-400">
+                            필수 보존 기능 체크리스트 (
+                            {apps[0].featureManifest.length}개)
+                          </p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {apps[0].featureManifest.map((feat, idx) => (
+                              <span
+                                key={`${feat}-${idx}`}
+                                className="rounded-md border border-emerald-400/20 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-200"
+                              >
+                                {feat}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      <div className="space-y-1">
+                        <p className="text-[11px] font-semibold text-zinc-400">
+                          버전별 누적 기록
+                        </p>
+                        {[...apps].reverse().map((ver) => (
+                          <div
+                            key={ver.id}
+                            className="flex items-start gap-2 text-[11px] text-zinc-300"
+                          >
+                            <span className="shrink-0 rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                              {ver.versionLabel}
+                            </span>
+                            <span className="leading-relaxed text-zinc-400">
+                              {ver.summary}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                      <p className="text-[10px] text-zinc-500">
+                        * 일반 업데이트 및 대화 승인 시 위 모든 버전의 기존 코드와
+                        기능이 자동 유지됩니다. 기존 기록을 완전히 비우고 백지부터
+                        다시 만들 때만 우측 [새로 생성] 버튼을 사용하세요.
+                      </p>
+                    </div>
+                  </details>
+                )}
               </form>
 
               {/* Live App Sandbox & Controls */}
