@@ -1,7 +1,10 @@
 import { NextResponse } from "next/server";
-import { getCeoSession } from "@/lib/auth";
+import { canActorAccessTask, getWorkspaceActor } from "@/lib/auth";
 import {
+  getGuestDailyUsage,
   getProjectMessage,
+  getTaskWithLogs,
+  recordGuestUsage,
   updateProjectMessageProposal,
 } from "@/lib/db";
 import {
@@ -15,15 +18,22 @@ interface RouteContext {
 }
 
 export async function PATCH(request: Request, context: RouteContext) {
-  const session = await getCeoSession();
-  if (!session) {
+  const actor = await getWorkspaceActor();
+  if (!actor) {
     return NextResponse.json(
-      { error: "대표자 로그인이 필요합니다." },
+      { error: "대표자 로그인 또는 게스트 체험 시작이 필요합니다." },
       { status: 401 }
     );
   }
 
   const { id, messageId: rawMessageId } = await context.params;
+  const task = getTaskWithLogs(id);
+  if (!task || !canActorAccessTask(actor, task)) {
+    return NextResponse.json(
+      { error: "해당 프로젝트를 찾을 수 없습니다." },
+      { status: 404 }
+    );
+  }
   const messageId = Number(rawMessageId);
   if (!Number.isInteger(messageId) || messageId <= 0) {
     return NextResponse.json(
@@ -73,9 +83,24 @@ export async function PATCH(request: Request, context: RouteContext) {
       );
     }
 
-    const modelOverride =
-      typeof payload.model === "string" &&
-      (ALLOWED_LEADER_MODELS as readonly string[]).includes(payload.model)
+    if (actor.kind === "guest") {
+      const quota = getGuestDailyUsage(actor.guestId, actor.ipHash);
+      if (quota.remaining <= 0) {
+        return NextResponse.json(
+          {
+            error: `게스트 일일 무료 체험 한도(${quota.limit}회)를 모두 사용했습니다.`,
+          },
+          { status: 429 }
+        );
+      }
+      recordGuestUsage(actor.guestId, actor.ipHash, "approve_update");
+    }
+
+    const isGuest = actor.kind === "guest";
+    const modelOverride = isGuest
+      ? "gemini-3.5-flash-lite"
+      : typeof payload.model === "string" &&
+          (ALLOWED_LEADER_MODELS as readonly string[]).includes(payload.model)
         ? payload.model
         : undefined;
 
@@ -83,7 +108,7 @@ export async function PATCH(request: Request, context: RouteContext) {
       const result = await approveMessageAppUpdate({
         taskId: id,
         messageId,
-        publishImmediately: payload.publishImmediately === true,
+        publishImmediately: isGuest ? false : payload.publishImmediately === true,
         modelOverride,
       });
       return NextResponse.json(result);

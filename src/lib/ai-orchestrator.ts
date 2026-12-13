@@ -51,6 +51,7 @@ export const ALLOWED_MODES: readonly TaskMode[] = ["fast", "deep"] as const;
 export const ALLOWED_PROJECT_TYPES: readonly ProjectType[] = [
   "general",
   "app",
+  "youtube",
 ] as const;
 
 export const FOLLOWUP_AGENTS: readonly AgentRoleName[] = [
@@ -400,13 +401,16 @@ async function runInitialDraft(
   attachment?: UploadedAttachment | null
 ): Promise<{ draftReport: string; financeSummary: string; title: string }> {
   const isGeneral = task.projectType === "general";
+  const isYoutube = task.projectType === "youtube";
   const financeGuide = isGeneral
     ? GENERAL_PROJECT_FINANCE_GUIDE
     : ZERO_COST_PILOT_FINANCE_GUIDE;
 
-  const projectModeNote = isGeneral
-    ? "⚠️ [일반 프로젝트 · 질문 모드]: 앱 개발이나 유료 구독 모델을 억지로 연결하지 마세요! 대표님이 물으신 주제와 목적 그 자체에 정확히 부합하는 실용적인 분석·답변·실행안을 작성하세요."
-    : "🚀 [수익화 앱 · 웹서비스 기획 모드]: 지금은 '기획·설계·재무 보고서' 단계입니다. (실제 앱 코드 생성은 이 보고서 완료 후 대표님이 '앱 생성 · 라이브 프리뷰' 탭에서 버튼을 눌러 실행합니다. 아직 앱을 실제로 만들어 배포했다고 허위로 쓰지 마세요!) 0원 파일럿 웹앱을 목표로 구체적인 기능 명세(PRD), 기술 설계, 0원 출시 전략, 최소 비용 재무 계획을 작성하세요.";
+  const projectModeNote = isYoutube
+    ? "🎬 [유튜브 동영상 제작 파이프라인 모드]: 앱 개발로 유도하지 말고, 바로 유튜브에 업로드할 수 있는 수준의 영상 제작 기획서와 대본 패키지를 작성하세요! 반드시 ① 3초 후킹 오프닝 + 전체 나레이션 대본, ② 타임코드별 컷/장면 스토리보드 및 자막 문구(16:9 롱폼 또는 9:16 쇼츠), ③ 클릭률을 높이는 썸네일 문구 3안 + 유튜브 제목·설명·해시태그(SEO), ④ 오라클 서버 ffmpeg 기반 0원 자동 편집·음성 합성 체크리스트를 구체적으로 포함하세요."
+    : isGeneral
+      ? "⚠️ [일반 프로젝트 · 질문 모드]: 앱 개발이나 유료 구독 모델을 억지로 연결하지 마세요! 대표님이 물으신 주제와 목적 그 자체에 정확히 부합하는 실용적인 분석·답변·실행안을 작성하세요."
+      : "🚀 [수익화 앱 · 웹서비스 기획 모드]: 지금은 '기획·설계·재무 보고서' 단계입니다. (실제 앱 코드 생성은 이 보고서 완료 후 대표님이 '앱 생성 · 라이브 프리뷰' 탭에서 버튼을 눌러 실행합니다. 아직 앱을 실제로 만들어 배포했다고 허위로 쓰지 마세요!) 0원 파일럿 웹앱을 목표로 구체적인 기능 명세(PRD), 기술 설계, 0원 출시 전략, 최소 비용 재무 계획을 작성하세요.";
 
   const directiveHeader = [
     projectModeNote,
@@ -1535,9 +1539,11 @@ export async function sendProjectFollowUp(params: {
       model: requestedModel,
       system_instruction: [
         personaGuide[params.targetAgent] ?? personaGuide["총괄 PM AI"],
-        task.projectType === "general"
-          ? "이 프로젝트는 '일반 프로젝트 · 질문'입니다. 대표님이 원하지 않는 한 앱 개발이나 수익화 모델을 억지로 붙이지 마세요."
-          : "이 프로젝트는 '수익화 앱 · 웹서비스'이며 1차 목표는 추가 비용 0원 파일럿입니다.",
+        task.projectType === "youtube"
+          ? "이 프로젝트는 '유튜브 동영상 제작 파이프라인'입니다. 영상 대본, 컷 편집 구성, 자막, 썸네일, SEO 최적화 관점에서 답하세요. 앱 코드 업데이트 제안(`needsAppUpdate`)은 반드시 `false`로 유지하세요."
+          : task.projectType === "general"
+            ? "이 프로젝트는 '일반 프로젝트 · 질문'입니다. 대표님이 원하지 않는 한 앱 개발이나 수익화 모델을 억지로 붙이지 마세요."
+            : "이 프로젝트는 '수익화 앱 · 웹서비스'이며 1차 목표는 추가 비용 0원 파일럿입니다.",
         ...(teamNotes.length > 0
           ? [
               "이번 요청은 [AI 팀 회의 모드]로 진행되었습니다. 아래 전달된 AI 팀원들의 분야별 검토 의견을 모두 종합해 ① 팀 합의 결론, ② 주요 쟁점/리스크 보완안, ③ 대표님께 추천하는 구체적 실행 단계를 명쾌하게 보고하세요.",

@@ -1,10 +1,12 @@
 import { NextResponse } from "next/server";
-import { getCeoSession } from "@/lib/auth";
+import { canActorAccessTask, getWorkspaceActor } from "@/lib/auth";
 import {
   addAgentLog,
   deleteTask,
+  getGuestDailyUsage,
   getProjectDetail,
   getTaskWithLogs,
+  recordGuestUsage,
   updateTask,
 } from "@/lib/db";
 import {
@@ -19,17 +21,17 @@ interface RouteContext {
 }
 
 export async function GET(_request: Request, context: RouteContext) {
-  const session = await getCeoSession();
-  if (!session) {
+  const actor = await getWorkspaceActor();
+  if (!actor) {
     return NextResponse.json(
-      { error: "대표자 로그인이 필요합니다." },
+      { error: "대표자 로그인 또는 게스트 체험 시작이 필요합니다." },
       { status: 401 }
     );
   }
 
   const { id } = await context.params;
   const detail = getProjectDetail(id);
-  if (!detail) {
+  if (!detail || !canActorAccessTask(actor, detail.task)) {
     return NextResponse.json(
       { error: "해당 프로젝트를 찾을 수 없습니다." },
       { status: 404 }
@@ -40,17 +42,17 @@ export async function GET(_request: Request, context: RouteContext) {
 }
 
 export async function PATCH(request: Request, context: RouteContext) {
-  const session = await getCeoSession();
-  if (!session) {
+  const actor = await getWorkspaceActor();
+  if (!actor) {
     return NextResponse.json(
-      { error: "대표자 로그인이 필요합니다." },
+      { error: "대표자 로그인 또는 게스트 체험 시작이 필요합니다." },
       { status: 401 }
     );
   }
 
   const { id } = await context.params;
   const existing = getTaskWithLogs(id);
-  if (!existing) {
+  if (!existing || !canActorAccessTask(actor, existing)) {
     return NextResponse.json(
       { error: "해당 업무를 찾을 수 없습니다." },
       { status: 404 }
@@ -115,6 +117,17 @@ export async function PATCH(request: Request, context: RouteContext) {
       );
     }
 
+    if (actor.kind === "guest") {
+      const quota = getGuestDailyUsage(actor.guestId, actor.ipHash);
+      if (quota.remaining <= 0) {
+        return NextResponse.json(
+          { error: `게스트 일일 무료 체험 한도(${quota.limit}회)를 모두 사용했습니다.` },
+          { status: 429 }
+        );
+      }
+      recordGuestUsage(actor.guestId, actor.ipHash, "debate");
+    }
+
     const updated = await runGuidedDebateRound(id, feedback);
     return NextResponse.json({ task: updated });
   }
@@ -136,6 +149,17 @@ export async function PATCH(request: Request, context: RouteContext) {
       );
     }
 
+    if (actor.kind === "guest") {
+      const quota = getGuestDailyUsage(actor.guestId, actor.ipHash);
+      if (quota.remaining <= 0) {
+        return NextResponse.json(
+          { error: `게스트 일일 무료 체험 한도(${quota.limit}회)를 모두 사용했습니다.` },
+          { status: 429 }
+        );
+      }
+      recordGuestUsage(actor.guestId, actor.ipHash, "revise");
+    }
+
     const revised = await reviseTaskWithFeedback(id, feedback);
     return NextResponse.json({ task: revised });
   }
@@ -146,6 +170,17 @@ export async function PATCH(request: Request, context: RouteContext) {
         { error: "GEMINI_API_KEY가 서버에 설정되지 않았습니다." },
         { status: 503 }
       );
+    }
+
+    if (actor.kind === "guest") {
+      const quota = getGuestDailyUsage(actor.guestId, actor.ipHash);
+      if (quota.remaining <= 0) {
+        return NextResponse.json(
+          { error: `게스트 일일 무료 체험 한도(${quota.limit}회)를 모두 사용했습니다.` },
+          { status: 429 }
+        );
+      }
+      recordGuestUsage(actor.guestId, actor.ipHash, "retry");
     }
 
     updateTask(id, { status: "진행 중", errorMessage: null });
@@ -160,15 +195,23 @@ export async function PATCH(request: Request, context: RouteContext) {
 }
 
 export async function DELETE(_request: Request, context: RouteContext) {
-  const session = await getCeoSession();
-  if (!session) {
+  const actor = await getWorkspaceActor();
+  if (!actor) {
     return NextResponse.json(
-      { error: "대표자 로그인이 필요합니다." },
+      { error: "로그인이 필요합니다." },
       { status: 401 }
     );
   }
 
   const { id } = await context.params;
+  const existing = getTaskWithLogs(id);
+  if (!existing || !canActorAccessTask(actor, existing)) {
+    return NextResponse.json(
+      { error: "해당 업무를 찾을 수 없습니다." },
+      { status: 404 }
+    );
+  }
+
   const deleted = deleteTask(id);
   if (!deleted) {
     return NextResponse.json(

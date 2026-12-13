@@ -1,6 +1,11 @@
 import { NextResponse } from "next/server";
-import { getCeoSession } from "@/lib/auth";
-import { getTaskWithLogs, setGeneratedAppPublished } from "@/lib/db";
+import { canActorAccessTask, getWorkspaceActor } from "@/lib/auth";
+import {
+  getGuestDailyUsage,
+  getTaskWithLogs,
+  recordGuestUsage,
+  setGeneratedAppPublished,
+} from "@/lib/db";
 import {
   ALLOWED_LEADER_MODELS,
   generateOrRefinePilotApp,
@@ -12,21 +17,33 @@ interface RouteContext {
 }
 
 export async function POST(request: Request, context: RouteContext) {
-  const session = await getCeoSession();
-  if (!session) {
+  const actor = await getWorkspaceActor();
+  if (!actor) {
     return NextResponse.json(
-      { error: "대표자 로그인이 필요합니다." },
+      { error: "대표자 로그인 또는 게스트 체험 시작이 필요합니다." },
       { status: 401 }
     );
   }
 
   const { id } = await context.params;
   const task = getTaskWithLogs(id);
-  if (!task) {
+  if (!task || !canActorAccessTask(actor, task)) {
     return NextResponse.json(
       { error: "해당 프로젝트를 찾을 수 없습니다." },
       { status: 404 }
     );
+  }
+
+  if (actor.kind === "guest") {
+    const quota = getGuestDailyUsage(actor.guestId, actor.ipHash);
+    if (quota.remaining <= 0) {
+      return NextResponse.json(
+        {
+          error: `게스트 일일 무료 체험 한도(${quota.limit}회)를 모두 사용했습니다.`,
+        },
+        { status: 429 }
+      );
+    }
   }
 
   if (!isGeminiConfigured()) {
@@ -64,11 +81,17 @@ export async function POST(request: Request, context: RouteContext) {
     );
   }
 
-  const modelOverride =
-    typeof payload.model === "string" &&
-    (ALLOWED_LEADER_MODELS as readonly string[]).includes(payload.model)
+  const isGuest = actor.kind === "guest";
+  const modelOverride = isGuest
+    ? "gemini-3.5-flash-lite"
+    : typeof payload.model === "string" &&
+        (ALLOWED_LEADER_MODELS as readonly string[]).includes(payload.model)
       ? payload.model
       : undefined;
+
+  if (actor.kind === "guest") {
+    recordGuestUsage(actor.guestId, actor.ipHash, "build_app");
+  }
 
   try {
     const app = await generateOrRefinePilotApp({
@@ -88,11 +111,14 @@ export async function POST(request: Request, context: RouteContext) {
 }
 
 export async function PATCH(request: Request, context: RouteContext) {
-  const session = await getCeoSession();
-  if (!session) {
+  const actor = await getWorkspaceActor();
+  if (!actor || actor.kind !== "ceo") {
     return NextResponse.json(
-      { error: "대표자 로그인이 필요합니다." },
-      { status: 401 }
+      {
+        error:
+          "공개 웹 주소 배포는 대표자 로그인 후 사용할 수 있습니다. 게스트 모드에서는 라이브 프리뷰와 HTML 저장을 이용해 주세요.",
+      },
+      { status: 403 }
     );
   }
 

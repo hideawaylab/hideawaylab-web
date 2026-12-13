@@ -9,9 +9,11 @@ import {
   BellRing,
   Bot,
   CheckCircle2,
+  Clapperboard,
   Clock,
   FolderKanban,
   Globe,
+  History,
   Layers,
   Loader2,
   LogOut,
@@ -29,7 +31,9 @@ import { BrandMark } from "@/components/Navbar";
 import { logoutAction } from "@/app/workspace/actions";
 import { ProjectDetailWorkspace } from "./ProjectDetailWorkspace";
 import type {
+  GuestQuotaStatus,
   LeaderModelId,
+  PipelineType,
   ProjectType,
   TaskCategory,
   TaskMode,
@@ -40,6 +44,7 @@ import type {
 
 const CATEGORIES: readonly TaskCategory[] = [
   "앱 · 서비스 개발",
+  "유튜브 · 영상 제작",
   "신규 수익화 · 사업",
   "일반 질문 · 리서치",
   "마케팅 · 콘텐츠",
@@ -54,6 +59,9 @@ const previewTasks: WorkspaceTaskRecord[] = [
     id: "DEMO-001",
     title: "1인 사업자용 영수증 정리 웹앱 0원 파일럿 기획",
     projectType: "app",
+    pipelineType: "app",
+    ownerType: "ceo",
+    guestSessionId: null,
     category: "앱 · 서비스 개발",
     directive:
       "1인 사업자용 영수증 정리 앱을 비용 0원 파일럿으로 기획하고 바로 테스트 앱까지 만들어 줘",
@@ -104,8 +112,10 @@ const previewTasks: WorkspaceTaskRecord[] = [
 ];
 
 interface WorkspaceDashboardProps {
-  mode: "authenticated" | "preview";
+  mode: "authenticated" | "guest" | "preview";
   ceoEmail?: string;
+  guestQuota?: GuestQuotaStatus | null;
+  initialPipeline?: PipelineType;
   initialTasks?: WorkspaceTaskRecord[];
   hasGeminiApiKey?: boolean;
   onExitPreview?: () => void;
@@ -114,27 +124,39 @@ interface WorkspaceDashboardProps {
 export function WorkspaceDashboard({
   mode,
   ceoEmail,
+  guestQuota: initialGuestQuota = null,
+  initialPipeline = "app",
   initialTasks = [],
   hasGeminiApiKey = false,
   onExitPreview,
 }: WorkspaceDashboardProps) {
   const router = useRouter();
-  const isAuthenticated = mode === "authenticated";
+  const isCeo = mode === "authenticated";
+  const isGuest = mode === "guest";
+  const isAuthenticated = isCeo || isGuest;
 
   const [tasks, setTasks] = useState<WorkspaceTaskRecord[]>(
     isAuthenticated ? initialTasks : previewTasks
+  );
+  const [guestQuota, setGuestQuota] = useState<GuestQuotaStatus | null>(
+    initialGuestQuota
   );
   const [previewOpenTaskId, setPreviewOpenTaskId] = useState<string | null>(
     null
   );
 
   // Command Bar inputs
-  const [projectType, setProjectType] = useState<ProjectType>("general");
-  const [category, setCategory] = useState<TaskCategory>("일반 질문 · 리서치");
+  const [projectType, setProjectType] = useState<ProjectType>(
+    initialPipeline === "youtube" ? "youtube" : "app"
+  );
+  const [category, setCategory] = useState<TaskCategory>(
+    initialPipeline === "youtube" ? "유튜브 · 영상 제작" : "앱 · 서비스 개발"
+  );
   const [directive, setDirective] = useState("");
   const [collabMode, setCollabMode] = useState<TaskMode>("fast");
-  const [leaderModel, setLeaderModel] =
-    useState<LeaderModelId>("gemini-4-hydrogen");
+  const [leaderModel, setLeaderModel] = useState<LeaderModelId>(
+    isGuest ? "gemini-3.5-flash-lite" : "gemini-4-hydrogen"
+  );
   const [workerModel, setWorkerModel] = useState<WorkerModelId>(
     "gemini-3.5-flash-lite"
   );
@@ -173,11 +195,19 @@ export function WorkspaceDashboard({
 
   function handleSwitchProjectType(nextType: ProjectType) {
     setProjectType(nextType);
-    if (nextType === "general" && category === "앱 · 서비스 개발") {
+    if (nextType === "youtube") {
+      setCategory("유튜브 · 영상 제작");
+    } else if (nextType === "general") {
       setCategory("일반 질문 · 리서치");
-    } else if (nextType === "app" && category === "일반 질문 · 리서치") {
+    } else if (nextType === "app") {
       setCategory("앱 · 서비스 개발");
     }
+  }
+
+  async function handleExitGuest() {
+    await fetch("/api/workspace/guest", { method: "DELETE" });
+    router.push("/workspace");
+    router.refresh();
   }
 
   function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
@@ -213,6 +243,9 @@ export function WorkspaceDashboard({
         id,
         title: trimmed.length > 36 ? `${trimmed.slice(0, 36)}…` : trimmed,
         projectType,
+        pipelineType: projectType === "youtube" ? "youtube" : "app",
+        ownerType: "ceo",
+        guestSessionId: null,
         category,
         directive: trimmed,
         mode: collabMode,
@@ -266,8 +299,12 @@ export function WorkspaceDashboard({
       });
       const data = (await res.json()) as {
         task?: WorkspaceTaskRecord;
+        guestQuota?: GuestQuotaStatus | null;
         error?: string;
       };
+      if (data.guestQuota) {
+        setGuestQuota(data.guestQuota);
+      }
       if (!res.ok || !data.task) {
         setActionError(data.error ?? "프로젝트 생성 중 오류가 발생했습니다.");
         return;
@@ -330,10 +367,16 @@ export function WorkspaceDashboard({
                 <span className="text-sm font-semibold text-white">
                   Hideaway AI Workspace
                 </span>
-                {isAuthenticated ? (
+                {isCeo ? (
                   <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
                     <ShieldCheck className="h-3 w-3" />
                     CEO AUTHENTICATED
+                  </span>
+                ) : isGuest ? (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-sky-400/35 bg-sky-500/15 px-2.5 py-0.5 text-[10px] font-medium text-sky-200">
+                    <Sparkles className="h-3 w-3" />
+                    게스트 체험 · 오늘 남음{" "}
+                    {guestQuota ? `${guestQuota.remaining}/${guestQuota.limit}회` : "3/3회"}
                   </span>
                 ) : (
                   <span className="rounded-full border border-amber-400/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">
@@ -342,15 +385,26 @@ export function WorkspaceDashboard({
                 )}
               </div>
               <p className="text-[11px] text-zinc-500">
-                {isAuthenticated
-                  ? `${ceoEmail ?? "CEO"} · 6인 AI 조직 · 연속 대화 · 0원 앱 빌더`
-                  : "공개 UI 미리보기 (실제 AI 협업·앱 생성은 대표자 로그인 후 가능)"}
+                {isCeo
+                  ? `${ceoEmail ?? "CEO"} · 앱 개발 & 유튜브 제작 듀얼 파이프라인`
+                  : isGuest
+                    ? "게스트 전용 격리 워크스페이스 · 무료 경량 모델 1일 3회 체험"
+                    : "공개 UI 미리보기 (실제 AI 협업은 게스트 체험 또는 CEO 로그인 후 가능)"}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            {isAuthenticated ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {isAuthenticated && (
+              <Link
+                href="/history"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 transition hover:bg-sky-500/20"
+              >
+                <History className="h-3.5 w-3.5" />
+                <span>히스토리</span>
+              </Link>
+            )}
+            {isCeo ? (
               <form action={logoutAction}>
                 <button
                   type="submit"
@@ -360,6 +414,15 @@ export function WorkspaceDashboard({
                   <span>로그아웃</span>
                 </button>
               </form>
+            ) : isGuest ? (
+              <button
+                type="button"
+                onClick={() => void handleExitGuest()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs text-zinc-300 transition hover:bg-white/10"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span>게스트 종료 · CEO 로그인</span>
+              </button>
             ) : (
               onExitPreview && (
                 <button
@@ -405,8 +468,33 @@ export function WorkspaceDashboard({
               <span>새 프로젝트 · 업무 지시</span>
             </div>
 
-            {/* Project Type Selector: General vs App */}
-            <div className="inline-flex rounded-xl border border-white/12 bg-black/45 p-1 text-xs">
+            {/* Pipeline & Project Type Selector: App / YouTube / General */}
+            <div className="inline-flex flex-wrap rounded-xl border border-white/12 bg-black/45 p-1 text-xs">
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => handleSwitchProjectType("app")}
+                className={`rounded-lg px-3 py-1.5 font-medium transition ${
+                  projectType === "app"
+                    ? "bg-emerald-500/25 text-emerald-100"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                🚀 앱 개발 파이프라인
+              </button>
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => handleSwitchProjectType("youtube")}
+                className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 font-medium transition ${
+                  projectType === "youtube"
+                    ? "bg-rose-500/25 text-rose-100"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <Clapperboard className="h-3.5 w-3.5" />
+                <span>유튜브 제작 파이프라인</span>
+              </button>
               <button
                 type="button"
                 disabled={isSubmitting}
@@ -419,30 +507,22 @@ export function WorkspaceDashboard({
               >
                 💬 일반 프로젝트 · 질문
               </button>
-              <button
-                type="button"
-                disabled={isSubmitting}
-                onClick={() => handleSwitchProjectType("app")}
-                className={`rounded-lg px-3 py-1.5 font-medium transition ${
-                  projectType === "app"
-                    ? "bg-emerald-500/25 text-emerald-100"
-                    : "text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                🚀 수익화 앱 · 웹서비스 (0원 파일럿)
-              </button>
             </div>
           </div>
 
           <h1 className="mt-3 text-xl font-bold text-white">
-            {projectType === "general"
-              ? "일반 질문이나 비즈니스 과제를 지시하세요"
-              : "0원 파일럿으로 만들 앱·서비스 아이디어를 지시하세요"}
+            {projectType === "youtube"
+              ? "유튜브에 업로드할 영상 주제·사진·소재를 지시하세요"
+              : projectType === "general"
+                ? "일반 질문이나 비즈니스 과제를 지시하세요"
+                : "0원 파일럿으로 만들 앱·서비스 아이디어를 지시하세요"}
           </h1>
           <p className="mt-1 text-xs text-zinc-400">
-            {projectType === "general"
-              ? "앱 개발로 억지 연결하지 않고 질문 자체에 정확히 답합니다. 완료 후 상세 창으로 바로 이동해 연속 대화를 이어갈 수 있습니다."
-              : "기보유 무료 서버(오라클·hideawaylab.kr) 기준으로 0원 파일럿 기획과 재무 분석을 완료한 뒤, 상세 창에서 바로 앱 코드까지 생성할 수 있습니다."}
+            {projectType === "youtube"
+              ? "3초 후킹 오프닝, 나레이션 대본, 타임코드 자막 스토리보드, 썸네일 문구, SEO 제목·태그까지 한 번에 제작합니다. (Phase D에서 사진·영상 업로드 기반 MP4 자동 렌더링 엔진이 추가됩니다)"
+              : projectType === "general"
+                ? "앱 개발로 억지 연결하지 않고 질문 자체에 정확히 답합니다. 완료 후 상세 창으로 바로 이동해 연속 대화를 이어갈 수 있습니다."
+                : "기보유 무료 서버(오라클·hideawaylab.kr) 기준으로 0원 파일럿 기획과 재무 분석을 완료한 뒤, 상세 창에서 바로 앱 코드까지 생성할 수 있습니다."}
           </p>
 
           <form onSubmit={handleAddDirective} className="mt-4 space-y-3">
@@ -453,9 +533,11 @@ export function WorkspaceDashboard({
                 onChange={(e) => setDirective(e.target.value)}
                 disabled={isSubmitting}
                 placeholder={
-                  projectType === "general"
-                    ? "예: 1인 사업자가 종합소득세 신고 전에 매달 챙겨야 할 경비 정리 체크리스트와 절세 팁 정리해 줘"
-                    : "예: 1인 사업자용 영수증·경비 정리 파일럿 웹앱 기획하고 0원 출시 방안 분석해 줘"
+                  projectType === "youtube"
+                    ? "예: 직장인 10분 자취 요리 쇼츠(9:16, 45초) — 첨부 사진 3장으로 후킹 대본, 컷별 자막, 썸네일 카피, 유튜브 SEO 태그 만들어 줘"
+                    : projectType === "general"
+                      ? "예: 1인 사업자가 종합소득세 신고 전에 매달 챙겨야 할 경비 정리 체크리스트와 절세 팁 정리해 줘"
+                      : "예: 1인 사업자용 영수증·경비 정리 파일럿 웹앱 기획하고 0원 출시 방안 분석해 줘"
                 }
                 className="flex-1 rounded-xl border border-white/12 bg-black/40 px-4 py-3 text-sm text-white placeholder:text-zinc-500 focus:border-emerald-400/60 focus:outline-none disabled:opacity-60"
               />

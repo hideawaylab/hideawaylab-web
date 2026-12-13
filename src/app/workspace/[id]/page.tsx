@@ -1,6 +1,6 @@
 import { notFound, redirect } from "next/navigation";
-import { getCeoSession } from "@/lib/auth";
-import { getProjectDetail } from "@/lib/db";
+import { canActorAccessTask, getWorkspaceActor } from "@/lib/auth";
+import { getGuestDailyUsage, getProjectDetail } from "@/lib/db";
 import { isGeminiConfigured } from "@/lib/ai-orchestrator";
 import { ProjectDetailWorkspace } from "@/components/workspace/ProjectDetailWorkspace";
 
@@ -13,21 +13,27 @@ interface ProjectDetailPageProps {
 export default async function WorkspaceProjectDetailPage({
   params,
 }: ProjectDetailPageProps) {
-  const session = await getCeoSession();
-  if (!session) {
+  const actor = await getWorkspaceActor();
+  if (!actor) {
     redirect("/workspace");
   }
 
   const { id } = await params;
   const bundle = getProjectDetail(id);
-  if (!bundle) {
+  if (!bundle || !canActorAccessTask(actor, bundle.task)) {
     notFound();
   }
 
+  const guestQuota =
+    actor.kind === "guest"
+      ? getGuestDailyUsage(actor.guestId, actor.ipHash)
+      : null;
+
   return (
     <ProjectDetailWorkspace
-      mode="authenticated"
-      ceoEmail={session.email}
+      mode={actor.kind === "ceo" ? "authenticated" : "guest"}
+      ceoEmail={actor.kind === "ceo" ? actor.email : undefined}
+      guestQuota={guestQuota}
       initialTask={bundle.task}
       initialMessages={bundle.messages}
       initialApps={bundle.apps}

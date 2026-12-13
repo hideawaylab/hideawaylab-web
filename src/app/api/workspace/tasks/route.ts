@@ -1,10 +1,14 @@
 import { NextResponse } from "next/server";
-import { getCeoSession } from "@/lib/auth";
+import { getWorkspaceActor } from "@/lib/auth";
 import {
   createTask,
+  deleteTasksScoped,
+  getGuestDailyUsage,
   listTasksWithLogs,
+  recordGuestUsage,
   TASK_CATEGORIES,
   type LeaderModelId,
+  type PipelineType,
   type ProjectType,
   type TaskCategory,
   type TaskMode,
@@ -56,29 +60,60 @@ function parseUrlList(raw: string): string[] {
     .slice(0, 2);
 }
 
-export async function GET() {
-  const session = await getCeoSession();
-  if (!session) {
+export async function GET(request: Request) {
+  const actor = await getWorkspaceActor();
+  if (!actor) {
     return NextResponse.json(
-      { error: "대표자 로그인이 필요합니다." },
+      { error: "로그인이 필요하거나 게스트 체험 모드를 시작해 주세요." },
       { status: 401 }
     );
   }
 
-  const tasks = listTasksWithLogs();
+  const { searchParams } = new URL(request.url);
+  const pipelineParam = searchParams.get("pipeline");
+  const pipelineType: PipelineType | undefined =
+    pipelineParam === "app" || pipelineParam === "youtube"
+      ? pipelineParam
+      : undefined;
+
+  const tasks =
+    actor.kind === "ceo"
+      ? listTasksWithLogs({ ownerType: "ceo", pipelineType })
+      : listTasksWithLogs({ guestSessionId: actor.guestId, pipelineType });
+
+  const guestQuota =
+    actor.kind === "guest"
+      ? getGuestDailyUsage(actor.guestId, actor.ipHash)
+      : null;
+
   return NextResponse.json({
     tasks,
+    actor: actor.kind,
+    guestQuota,
     hasApiKey: isGeminiConfigured(),
   });
 }
 
 export async function POST(request: Request) {
-  const session = await getCeoSession();
-  if (!session) {
+  const actor = await getWorkspaceActor();
+  if (!actor) {
     return NextResponse.json(
-      { error: "대표자 로그인이 필요합니다." },
+      { error: "대표자 로그인 또는 게스트 체험 시작이 필요합니다." },
       { status: 401 }
     );
+  }
+
+  if (actor.kind === "guest") {
+    const quota = getGuestDailyUsage(actor.guestId, actor.ipHash);
+    if (quota.remaining <= 0) {
+      return NextResponse.json(
+        {
+          error: `게스트 일일 무료 체험 한도(${quota.limit}회)를 모두 사용했습니다. 내일 다시 이용해 주시거나 대표자 계정으로 로그인해 주세요.`,
+          guestQuota: quota,
+        },
+        { status: 429 }
+      );
+    }
   }
 
   let rawDirective = "";
@@ -198,32 +233,42 @@ export async function POST(request: Request) {
     : "general";
 
   const defaultCategory: TaskCategory =
-    projectType === "general" ? "일반 질문 · 리서치" : "앱 · 서비스 개발";
+    projectType === "youtube"
+      ? "유튜브 · 영상 제작"
+      : projectType === "general"
+        ? "일반 질문 · 리서치"
+        : "앱 · 서비스 개발";
   const category: TaskCategory = TASK_CATEGORIES.includes(
     rawCategory as TaskCategory
   )
     ? (rawCategory as TaskCategory)
     : defaultCategory;
 
-  const mode: TaskMode = ALLOWED_MODES.includes(rawMode as TaskMode)
-    ? (rawMode as TaskMode)
-    : "fast";
+  const isGuest = actor.kind === "guest";
 
-  const leaderModel: LeaderModelId = ALLOWED_LEADER_MODELS.includes(
-    rawLeaderModel as LeaderModelId
-  )
-    ? (rawLeaderModel as LeaderModelId)
-    : "gemini-4-hydrogen";
+  // Guest mode always runs lightweight free tier models and fast single-round orchestration.
+  const mode: TaskMode = isGuest
+    ? "fast"
+    : ALLOWED_MODES.includes(rawMode as TaskMode)
+      ? (rawMode as TaskMode)
+      : "fast";
 
-  const workerModel: WorkerModelId = ALLOWED_WORKER_MODELS.includes(
-    rawWorkerModel as WorkerModelId
-  )
-    ? (rawWorkerModel as WorkerModelId)
-    : "gemini-3.5-flash-lite";
+  const leaderModel: LeaderModelId = isGuest
+    ? "gemini-3.5-flash-lite"
+    : ALLOWED_LEADER_MODELS.includes(rawLeaderModel as LeaderModelId)
+      ? (rawLeaderModel as LeaderModelId)
+      : "gemini-4-hydrogen";
+
+  const workerModel: WorkerModelId = isGuest
+    ? "gemini-3.5-flash-lite"
+    : ALLOWED_WORKER_MODELS.includes(rawWorkerModel as WorkerModelId)
+      ? (rawWorkerModel as WorkerModelId)
+      : "gemini-3.5-flash-lite";
 
   const parsedRounds = Number(rawMaxRounds);
-  const maxReviewRounds =
-    Number.isInteger(parsedRounds) && parsedRounds >= 1 && parsedRounds <= 3
+  const maxReviewRounds = isGuest
+    ? 1
+    : Number.isInteger(parsedRounds) && parsedRounds >= 1 && parsedRounds <= 3
       ? parsedRounds
       : 2;
 
@@ -237,9 +282,19 @@ export async function POST(request: Request) {
     );
   }
 
+  if (actor.kind === "guest") {
+    recordGuestUsage(actor.guestId, actor.ipHash, "create_task");
+  }
+
+  const pipelineType: PipelineType =
+    projectType === "youtube" ? "youtube" : "app";
+
   const created = createTask({
     directive,
     projectType,
+    pipelineType,
+    ownerType: actor.kind,
+    guestSessionId: actor.kind === "guest" ? actor.guestId : null,
     category,
     mode,
     leaderModel,
@@ -255,5 +310,52 @@ export async function POST(request: Request) {
     referenceUrls,
   });
 
-  return NextResponse.json({ task: completed }, { status: 201 });
+  const guestQuota =
+    actor.kind === "guest"
+      ? getGuestDailyUsage(actor.guestId, actor.ipHash)
+      : null;
+
+  return NextResponse.json({ task: completed, guestQuota }, { status: 201 });
+}
+
+export async function DELETE(request: Request) {
+  const actor = await getWorkspaceActor();
+  if (!actor) {
+    return NextResponse.json(
+      { error: "로그인이 필요합니다." },
+      { status: 401 }
+    );
+  }
+
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return NextResponse.json(
+      { error: "잘못된 요청 형식입니다." },
+      { status: 400 }
+    );
+  }
+
+  const ids = Array.isArray((body as { ids?: unknown })?.ids)
+    ? ((body as { ids: unknown[] }).ids.filter(
+        (v): v is string => typeof v === "string"
+      ) as string[])
+    : [];
+
+  if (ids.length === 0) {
+    return NextResponse.json(
+      { error: "삭제할 프로젝트를 선택해 주세요." },
+      { status: 400 }
+    );
+  }
+
+  const deletedCount = deleteTasksScoped(
+    ids,
+    actor.kind === "ceo"
+      ? { ownerType: "ceo" }
+      : { ownerType: "guest", guestSessionId: actor.guestId }
+  );
+
+  return NextResponse.json({ ok: true, deletedCount });
 }

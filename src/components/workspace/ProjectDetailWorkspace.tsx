@@ -18,6 +18,7 @@ import {
   ExternalLink,
   FileText,
   Globe,
+  History,
   Loader2,
   LogOut,
   MessageCircle,
@@ -43,6 +44,7 @@ import { stripSandboxedShim } from "@/lib/app-html";
 import type {
   AgentRoleName,
   GeneratedAppRecord,
+  GuestQuotaStatus,
   ProjectMessageRecord,
   WorkspaceTaskRecord,
 } from "@/lib/db";
@@ -69,8 +71,9 @@ const roleBadgeStyles: Record<AgentRoleName, string> = {
 };
 
 interface ProjectDetailWorkspaceProps {
-  mode: "authenticated" | "preview";
+  mode: "authenticated" | "guest" | "preview";
   ceoEmail?: string;
+  guestQuota?: GuestQuotaStatus | null;
   initialTask: WorkspaceTaskRecord;
   initialMessages: ProjectMessageRecord[];
   initialApps: GeneratedAppRecord[];
@@ -81,6 +84,7 @@ interface ProjectDetailWorkspaceProps {
 export function ProjectDetailWorkspace({
   mode,
   ceoEmail,
+  guestQuota = null,
   initialTask,
   initialMessages,
   initialApps,
@@ -88,7 +92,9 @@ export function ProjectDetailWorkspace({
   onBackToList,
 }: ProjectDetailWorkspaceProps) {
   const router = useRouter();
-  const isAuthenticated = mode === "authenticated";
+  const isCeo = mode === "authenticated";
+  const isGuest = mode === "guest";
+  const isAuthenticated = isCeo || isGuest;
 
   const [task, setTask] = useState<WorkspaceTaskRecord>(initialTask);
   const [messages, setMessages] =
@@ -631,10 +637,15 @@ export function ProjectDetailWorkspace({
               <span className="font-mono text-xs text-emerald-400">
                 {task.id}
               </span>
-              {isAuthenticated ? (
+              {isCeo ? (
                 <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-300">
                   <ShieldCheck className="h-3 w-3" />
                   {ceoEmail ?? "CEO"}
+                </span>
+              ) : isGuest ? (
+                <span className="inline-flex items-center gap-1 rounded-full border border-sky-400/30 bg-sky-500/15 px-2.5 py-0.5 text-[10px] text-sky-200">
+                  게스트 · 남음{" "}
+                  {guestQuota ? `${guestQuota.remaining}/${guestQuota.limit}회` : "3회"}
                 </span>
               ) : (
                 <span className="rounded-full border border-amber-400/30 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-300">
@@ -646,6 +657,15 @@ export function ProjectDetailWorkspace({
 
           <div className="flex items-center gap-2">
             {isAuthenticated && (
+              <Link
+                href="/history"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 transition hover:bg-sky-500/20"
+              >
+                <History className="h-3.5 w-3.5" />
+                <span>히스토리</span>
+              </Link>
+            )}
+            {isCeo && (
               <form action={logoutAction}>
                 <button
                   type="submit"
@@ -677,14 +697,18 @@ export function ProjectDetailWorkspace({
                 </span>
                 <span
                   className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
-                    task.projectType === "general"
-                      ? "border-sky-400/30 bg-sky-500/10 text-sky-200"
-                      : "border-emerald-400/30 bg-emerald-500/10 text-emerald-200"
+                    task.projectType === "youtube"
+                      ? "border-rose-400/30 bg-rose-500/15 text-rose-200"
+                      : task.projectType === "general"
+                        ? "border-sky-400/30 bg-sky-500/10 text-sky-200"
+                        : "border-emerald-400/30 bg-emerald-500/10 text-emerald-200"
                   }`}
                 >
-                  {task.projectType === "general"
-                    ? "일반 프로젝트 · 질문"
-                    : "수익화 앱 · 0원 파일럿"}
+                  {task.projectType === "youtube"
+                    ? "🎬 유튜브 제작 파이프라인"
+                    : task.projectType === "general"
+                      ? "일반 프로젝트 · 질문"
+                      : "수익화 앱 · 0원 파일럿"}
                 </span>
                 <span className="rounded-md bg-white/6 px-2 py-0.5 text-[11px] text-zinc-300">
                   {task.category}
@@ -1710,7 +1734,7 @@ export function ProjectDetailWorkspace({
                         <span>HTML 저장</span>
                       </button>
 
-                      {isAuthenticated && (
+                      {isCeo && (
                         <button
                           type="button"
                           disabled={isTogglingPublish}

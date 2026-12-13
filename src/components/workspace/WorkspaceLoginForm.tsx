@@ -10,20 +10,24 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { BrandMark } from "@/components/Navbar";
+import { GuestStartButton } from "@/components/GuestStartButton";
 import { siteConfig } from "@/config/site";
 import { loginAction, type LoginActionState } from "@/app/workspace/actions";
 import { WorkspaceDashboard } from "./WorkspaceDashboard";
+import type { PipelineType } from "@/lib/db";
 
 const initialLoginState: LoginActionState = { error: null };
 
 interface WorkspaceLoginFormProps {
   isAuthConfigured: boolean;
   defaultEmail: string;
+  initialPipeline?: PipelineType;
 }
 
 export function WorkspaceLoginForm({
   isAuthConfigured,
   defaultEmail,
+  initialPipeline = "app",
 }: WorkspaceLoginFormProps) {
   const [previewMode, setPreviewMode] = useState(false);
   const [state, formAction, isPending] = useActionState(
@@ -144,17 +148,23 @@ export function WorkspaceLoginForm({
             </div>
           )}
 
-          <div className="mt-6 border-t border-white/8 pt-5">
+          <div className="mt-6 space-y-2.5 border-t border-white/8 pt-5">
+            <GuestStartButton
+              targetPath={`/workspace?pipeline=${initialPipeline}`}
+              label="게스트 모드로 무료 체험 시작 (1일 3회)"
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-400 py-2.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-300 disabled:opacity-60"
+            />
             <button
               type="button"
               onClick={() => setPreviewMode(true)}
-              className="flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-400/30 bg-emerald-500/10 py-2.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/20"
+              className="flex w-full items-center justify-center gap-2 rounded-xl border border-white/12 bg-white/[0.04] py-2 text-xs font-medium text-zinc-300 transition hover:bg-white/10"
             >
-              <Eye className="h-4 w-4" />
-              <span>Phase 2 AI 협업 대시보드 미리보기</span>
+              <Eye className="h-3.5 w-3.5" />
+              <span>로그인 없이 데모 UI만 둘러보기</span>
             </button>
-            <p className="mt-2.5 text-center text-[11px] text-zinc-500">
-              로그인 전에도 UI를 체험해 볼 수 있는 공개 미리보기 모드입니다.
+            <p className="pt-1 text-center text-[11px] text-zinc-500">
+              게스트 모드는 무료 경량 모델로 하루 3회 실제 AI 워크스페이스를 체험할 수
+              있으며, 작업 기록은 본인 세션에만 격리 저장됩니다.
             </p>
           </div>
         </div>

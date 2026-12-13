@@ -26,7 +26,7 @@ export const siteConfig = {
     domain: "hideawaylab.kr",
     url: "https://hideawaylab.kr",
     tagline:
-      "아이디어에서 수익까지, 앱 개발과 다양한 디지털 비즈니스를 AI 조직과 함께 기획하고 실행합니다.",
+      "앱 개발부터 유튜브 영상 제작까지 — 멀티 AI 팀이 크로스체크로 기획·제작·검증하는 1인 수익화 스튜디오.",
   },
   business: {
     companyName: "하이드어웨이 랩 (Hideaway Lab)",
@@ -157,32 +157,32 @@ export const siteConfig = {
   ] as AgentRole[],
   roadmap: [
     {
-      phase: "Phase 1",
-      title: "브랜드 기반 & 공식 웹페이지",
+      phase: "Phase A",
+      title: "듀얼 파이프라인 허브 · 게스트 · 히스토리",
       status: "완료",
       detail:
-        "hideawaylab.kr 도메인 연결, 오라클 클라우드 자동 HTTPS 배포, 대표자 전용 자체 로그인 구축 완료",
+        "앱 개발 & 유튜브 제작 2대 수익화 파이프라인 진입 허브, 게스트 무료 체험(1일 3회) 창구, 전용 히스토리 조회·삭제 탭 구축",
     },
     {
-      phase: "Phase 2",
-      title: "6인 AI 협업 · 리뷰 엔진",
+      phase: "Phase B",
+      title: "멀티 AI 3사 크로스체크 조직",
       status: "진행 중",
       detail:
-        "Gemini API + SQLite 기반 6인 AI 협업, 재무 분석, 리뷰어 리젝·재토론 및 긴급 회의 소집 시스템 가동",
+        "Gemini · ChatGPT · Claude(및 무료 멀티 모델) 어댑터 통합, 팀원 간 상호 크로스체크 토론 및 최상위 모델 지원",
     },
     {
-      phase: "Phase 3",
-      title: "실무 도구 연동 & 자동화",
+      phase: "Phase C",
+      title: "레이어드 앱 빌더 & 자동 QA 검수 게이트",
       status: "예정",
       detail:
-        "실시간 웹 검색, 문서 내보내기(MD/PDF), GitHub, 이메일 연동 및 파일 분석 기능 고도화",
+        "기능별 독립 레이어 분리 코딩(기존 기능 무손상)과 문법·실행·반영 자동 검증 통과 시에만 리비전 공개",
     },
     {
-      phase: "Phase 4",
-      title: "자체 수익화 앱 출시 & 확장",
+      phase: "Phase D",
+      title: "유튜브 자동 영상 합성(ffmpeg) 파이프라인",
       status: "예정",
       detail:
-        "첫 자체 앱 개발 실전 투입, 지속적인 프로덕트 론칭 및 플랫폼 SaaS 확장 검토",
+        "사진·영상 업로드 → AI 대본/자막/음성(TTS) → 오라클 서버 ffmpeg 기반 16:9 · 9:16 쇼츠 MP4 자동 렌더링 및 다운로드",
     },
   ],
 };

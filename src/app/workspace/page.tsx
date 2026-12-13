@@ -1,5 +1,9 @@
-import { getCeoSession, isAuthConfigured } from "@/lib/auth";
-import { listTasksWithLogs } from "@/lib/db";
+import { getWorkspaceActor, isAuthConfigured } from "@/lib/auth";
+import {
+  getGuestDailyUsage,
+  listTasksWithLogs,
+  type PipelineType,
+} from "@/lib/db";
 import { isGeminiConfigured } from "@/lib/ai-orchestrator";
 import { siteConfig } from "@/config/site";
 import { WorkspaceDashboard } from "@/components/workspace/WorkspaceDashboard";
@@ -7,15 +11,40 @@ import { WorkspaceLoginForm } from "@/components/workspace/WorkspaceLoginForm";
 
 export const dynamic = "force-dynamic";
 
-export default async function WorkspacePage() {
-  const session = await getCeoSession();
+interface WorkspacePageProps {
+  searchParams: Promise<{ pipeline?: string }>;
+}
 
-  if (session) {
-    const initialTasks = listTasksWithLogs();
+export default async function WorkspacePage({
+  searchParams,
+}: WorkspacePageProps) {
+  const { pipeline } = await searchParams;
+  const initialPipeline: PipelineType =
+    pipeline === "youtube" ? "youtube" : "app";
+
+  const actor = await getWorkspaceActor();
+
+  if (actor?.kind === "ceo") {
+    const initialTasks = listTasksWithLogs({ ownerType: "ceo" });
     return (
       <WorkspaceDashboard
         mode="authenticated"
-        ceoEmail={session.email}
+        ceoEmail={actor.email}
+        initialPipeline={initialPipeline}
+        initialTasks={initialTasks}
+        hasGeminiApiKey={isGeminiConfigured()}
+      />
+    );
+  }
+
+  if (actor?.kind === "guest") {
+    const initialTasks = listTasksWithLogs({ guestSessionId: actor.guestId });
+    const guestQuota = getGuestDailyUsage(actor.guestId, actor.ipHash);
+    return (
+      <WorkspaceDashboard
+        mode="guest"
+        guestQuota={guestQuota}
+        initialPipeline={initialPipeline}
         initialTasks={initialTasks}
         hasGeminiApiKey={isGeminiConfigured()}
       />
@@ -26,6 +55,7 @@ export default async function WorkspacePage() {
     <WorkspaceLoginForm
       isAuthConfigured={isAuthConfigured()}
       defaultEmail={siteConfig.business.email}
+      initialPipeline={initialPipeline}
     />
   );
 }

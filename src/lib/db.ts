@@ -2,7 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export type ProjectType = "general" | "app";
+export type ProjectType = "general" | "app" | "youtube";
+export type PipelineType = "app" | "youtube";
+export type TaskOwnerType = "ceo" | "guest";
 export type TaskMode = "fast" | "deep";
 export type LeaderModelId =
   | "gemini-4-hydrogen"
@@ -18,6 +20,7 @@ export type ReviewVerdict = "PASS" | "REJECT" | "MEETING";
 export type TaskStatus = "진행 중" | "승인 대기" | "회의 소집" | "완료" | "오류";
 export type TaskCategory =
   | "앱 · 서비스 개발"
+  | "유튜브 · 영상 제작"
   | "신규 수익화 · 사업"
   | "일반 질문 · 리서치"
   | "마케팅 · 콘텐츠"
@@ -26,12 +29,15 @@ export type TaskCategory =
 
 export const TASK_CATEGORIES: readonly TaskCategory[] = [
   "앱 · 서비스 개발",
+  "유튜브 · 영상 제작",
   "신규 수익화 · 사업",
   "일반 질문 · 리서치",
   "마케팅 · 콘텐츠",
   "재무 · 운영",
   "기타",
 ] as const;
+
+export const GUEST_DAILY_LIMIT = 3;
 
 export type AgentRoleName =
   | "총괄 PM AI"
@@ -104,6 +110,9 @@ export interface WorkspaceTaskRecord {
   id: string;
   title: string;
   projectType: ProjectType;
+  pipelineType: PipelineType;
+  ownerType: TaskOwnerType;
+  guestSessionId: string | null;
   category: TaskCategory;
   directive: string;
   mode: TaskMode;
@@ -140,6 +149,9 @@ interface RawTaskRow {
   id: string;
   title: string;
   project_type: string | null;
+  pipeline_type: string | null;
+  owner_type: string | null;
+  guest_session_id: string | null;
   category: string | null;
   directive: string;
   mode: string;
@@ -305,17 +317,40 @@ function getDb(): DatabaseSync {
       FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS guest_usage (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      usage_date TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      ip_hash TEXT NOT NULL,
+      action TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_agent_logs_task_id ON agent_logs(task_id);
     CREATE INDEX IF NOT EXISTS idx_project_messages_task_id ON project_messages(task_id);
     CREATE INDEX IF NOT EXISTS idx_generated_apps_task_id ON generated_apps(task_id);
     CREATE INDEX IF NOT EXISTS idx_generated_apps_slug ON generated_apps(slug);
     CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_guest_usage_date_session ON guest_usage(usage_date, session_id);
+    CREATE INDEX IF NOT EXISTS idx_guest_usage_date_ip ON guest_usage(usage_date, ip_hash);
   `);
 
   ensureTableColumns(db, "tasks", [
     {
       name: "project_type",
       sql: "ALTER TABLE tasks ADD COLUMN project_type TEXT NOT NULL DEFAULT 'app'",
+    },
+    {
+      name: "pipeline_type",
+      sql: "ALTER TABLE tasks ADD COLUMN pipeline_type TEXT NOT NULL DEFAULT 'app'",
+    },
+    {
+      name: "owner_type",
+      sql: "ALTER TABLE tasks ADD COLUMN owner_type TEXT NOT NULL DEFAULT 'ceo'",
+    },
+    {
+      name: "guest_session_id",
+      sql: "ALTER TABLE tasks ADD COLUMN guest_session_id TEXT",
     },
     {
       name: "category",
@@ -546,12 +581,25 @@ function mapTaskRow(
     ? (row.category as TaskCategory)
     : "앱 · 서비스 개발";
   const projectType: ProjectType =
-    row.project_type === "general" ? "general" : "app";
+    row.project_type === "general"
+      ? "general"
+      : row.project_type === "youtube"
+        ? "youtube"
+        : "app";
+  const pipelineType: PipelineType =
+    row.pipeline_type === "youtube" || projectType === "youtube"
+      ? "youtube"
+      : "app";
+  const ownerType: TaskOwnerType =
+    row.owner_type === "guest" ? "guest" : "ceo";
 
   return {
     id: row.id,
     title: row.title,
     projectType,
+    pipelineType,
+    ownerType,
+    guestSessionId: row.guest_session_id ?? null,
     category,
     directive: row.directive,
     mode: row.mode as TaskMode,
@@ -595,11 +643,38 @@ function generateTaskId(db: DatabaseSync): string {
   return `TASK-${Date.now().toString().slice(-6)}`;
 }
 
-export function listTasksWithLogs(): WorkspaceTaskRecord[] {
+export interface TaskListFilter {
+  ownerType?: TaskOwnerType;
+  guestSessionId?: string;
+  includeAllOwners?: boolean;
+  pipelineType?: PipelineType;
+}
+
+export function listTasksWithLogs(
+  filter?: TaskListFilter
+): WorkspaceTaskRecord[] {
   const db = getDb();
+  const clauses: string[] = [];
+  const params: Array<string> = [];
+
+  if (filter?.guestSessionId) {
+    clauses.push("owner_type = 'guest' AND guest_session_id = ?");
+    params.push(filter.guestSessionId);
+  } else if (!filter?.includeAllOwners) {
+    const owner = filter?.ownerType ?? "ceo";
+    clauses.push("COALESCE(owner_type, 'ceo') = ?");
+    params.push(owner);
+  }
+
+  if (filter?.pipelineType) {
+    clauses.push("COALESCE(pipeline_type, 'app') = ?");
+    params.push(filter.pipelineType);
+  }
+
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
   const taskRows = db
-    .prepare("SELECT * FROM tasks ORDER BY updated_at DESC")
-    .all() as unknown as RawTaskRow[];
+    .prepare(`SELECT * FROM tasks ${whereSql} ORDER BY updated_at DESC`)
+    .all(...params) as unknown as RawTaskRow[];
 
   if (taskRows.length === 0) {
     return [];
@@ -701,6 +776,9 @@ export function getProjectDetail(id: string): ProjectDetailBundle | null {
 export function createTask(params: {
   directive: string;
   projectType: ProjectType;
+  pipelineType?: PipelineType;
+  ownerType?: TaskOwnerType;
+  guestSessionId?: string | null;
   category: TaskCategory;
   mode: TaskMode;
   leaderModel: LeaderModelId;
@@ -717,18 +795,25 @@ export function createTask(params: {
     params.directive.length > 42
       ? `${params.directive.slice(0, 42)}…`
       : params.directive;
+  const resolvedPipeline: PipelineType =
+    params.pipelineType ?? (params.projectType === "youtube" ? "youtube" : "app");
+  const resolvedOwner: TaskOwnerType = params.ownerType ?? "ceo";
 
   db.prepare(
     `INSERT INTO tasks (
-      id, title, project_type, category, directive, mode, model,
+      id, title, project_type, pipeline_type, owner_type, guest_session_id,
+      category, directive, mode, model,
       leader_model, worker_model, max_review_rounds,
       review_rounds, reference_urls, attachment_name, attachment_mime,
       status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
   ).run(
     id,
     initialTitle,
     params.projectType,
+    resolvedPipeline,
+    resolvedOwner,
+    resolvedOwner === "guest" ? (params.guestSessionId ?? null) : null,
     params.category,
     params.directive,
     params.mode,
@@ -1068,4 +1153,89 @@ export function deleteTask(id: string): boolean {
   const db = getDb();
   const result = db.prepare("DELETE FROM tasks WHERE id = ?").run(id);
   return Number(result.changes) > 0;
+}
+
+export function deleteTasksScoped(
+  ids: string[],
+  scope:
+    | { ownerType: "ceo" }
+    | { ownerType: "guest"; guestSessionId: string }
+): number {
+  const cleanIds = Array.from(
+    new Set(ids.map((id) => id.trim()).filter((id) => id.length > 0))
+  ).slice(0, 100);
+  if (cleanIds.length === 0) return 0;
+
+  const db = getDb();
+  let deletedCount = 0;
+  for (const id of cleanIds) {
+    const res =
+      scope.ownerType === "ceo"
+        ? db.prepare("DELETE FROM tasks WHERE id = ?").run(id)
+        : db
+            .prepare(
+              "DELETE FROM tasks WHERE id = ? AND owner_type = 'guest' AND guest_session_id = ?"
+            )
+            .run(id, scope.guestSessionId);
+    deletedCount += Number(res.changes);
+  }
+  return deletedCount;
+}
+
+function getTodayKstDateString(): string {
+  const kst = new Date(Date.now() + 9 * 60 * 60 * 1000);
+  return kst.toISOString().slice(0, 10);
+}
+
+export interface GuestQuotaStatus {
+  used: number;
+  limit: number;
+  remaining: number;
+}
+
+export function getGuestDailyUsage(
+  sessionId: string,
+  ipHash: string
+): GuestQuotaStatus {
+  const db = getDb();
+  const today = getTodayKstDateString();
+
+  const bySession =
+    (
+      db
+        .prepare(
+          "SELECT COUNT(*) as cnt FROM guest_usage WHERE usage_date = ? AND session_id = ?"
+        )
+        .get(today, sessionId) as { cnt: number } | undefined
+    )?.cnt ?? 0;
+
+  const byIp =
+    (
+      db
+        .prepare(
+          "SELECT COUNT(*) as cnt FROM guest_usage WHERE usage_date = ? AND ip_hash = ?"
+        )
+        .get(today, ipHash) as { cnt: number } | undefined
+    )?.cnt ?? 0;
+
+  const used = Math.max(bySession, byIp);
+  return {
+    used,
+    limit: GUEST_DAILY_LIMIT,
+    remaining: Math.max(0, GUEST_DAILY_LIMIT - used),
+  };
+}
+
+export function recordGuestUsage(
+  sessionId: string,
+  ipHash: string,
+  action: string
+): void {
+  const db = getDb();
+  const today = getTodayKstDateString();
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO guest_usage (usage_date, session_id, ip_hash, action, created_at)
+     VALUES (?, ?, ?, ?, ?)`
+  ).run(today, sessionId, ipHash, action, now);
 }
