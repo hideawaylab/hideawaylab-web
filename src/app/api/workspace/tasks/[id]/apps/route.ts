@@ -7,7 +7,7 @@ import {
   setGeneratedAppPublished,
 } from "@/lib/db";
 import {
-  ALLOWED_LEADER_MODELS,
+  ALLOWED_APP_BUILDER_MODELS,
   generateOrRefinePilotApp,
   isGeminiConfigured,
 } from "@/lib/ai-orchestrator";
@@ -85,7 +85,7 @@ export async function POST(request: Request, context: RouteContext) {
   const modelOverride = isGuest
     ? "gemini-3.5-flash-lite"
     : typeof payload.model === "string" &&
-        (ALLOWED_LEADER_MODELS as readonly string[]).includes(payload.model)
+        ALLOWED_APP_BUILDER_MODELS.includes(payload.model)
       ? payload.model
       : undefined;
 

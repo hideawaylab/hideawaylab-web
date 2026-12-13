@@ -2,6 +2,7 @@ import { notFound, redirect } from "next/navigation";
 import { canActorAccessTask, getWorkspaceActor } from "@/lib/auth";
 import { getGuestDailyUsage, getProjectDetail } from "@/lib/db";
 import { isGeminiConfigured } from "@/lib/ai-orchestrator";
+import { getProviderStatuses } from "@/lib/ai-providers";
 import { ProjectDetailWorkspace } from "@/components/workspace/ProjectDetailWorkspace";
 
 export const dynamic = "force-dynamic";
@@ -34,6 +35,7 @@ export default async function WorkspaceProjectDetailPage({
       mode={actor.kind === "ceo" ? "authenticated" : "guest"}
       ceoEmail={actor.kind === "ceo" ? actor.email : undefined}
       guestQuota={guestQuota}
+      providerStatuses={getProviderStatuses()}
       initialTask={bundle.task}
       initialMessages={bundle.messages}
       initialApps={bundle.apps}

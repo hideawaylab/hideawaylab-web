@@ -32,6 +32,14 @@ import {
   stripSandboxedShim,
   type PreservationAuditResult,
 } from "./app-html";
+import {
+  callExternalProvider,
+  isProviderConfigured,
+  resolveSeatProvider,
+  supportsGeminiThinkingLevel,
+  type AiProviderId,
+  type GeminiThinkingLevel,
+} from "./ai-providers";
 
 export const ALLOWED_LEADER_MODELS: readonly LeaderModelId[] = [
   "gemini-4-hydrogen",
@@ -71,9 +79,20 @@ export interface UploadedAttachment {
   sizeBytes: number;
 }
 
+export const ALLOWED_APP_BUILDER_MODELS: readonly string[] = [
+  "gemini-4-hydrogen",
+  "gemini-4-neon",
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
+  "provider:anthropic",
+  "provider:openai",
+  "provider:openrouter",
+] as const;
+
 export interface OrchestrationToolContext {
   attachment?: UploadedAttachment | null;
   referenceUrls?: string[];
+  crossCheck?: boolean;
 }
 
 const PASS_SCORE_THRESHOLD = 85;
@@ -165,6 +184,7 @@ interface SafeInteractionRequest {
     schema: Record<string, unknown>;
   };
   max_output_tokens?: number;
+  thinkingLevel?: GeminiThinkingLevel;
 }
 
 interface SafeInteractionResponse {
@@ -174,8 +194,8 @@ interface SafeInteractionResponse {
 }
 
 /**
- * Calls Gemini Interactions API and automatically falls back from Hydrogen -> Flash-Lite
- * when Free Tier quota / 429 rate-limit errors occur so multi-agent workflows finish cleanly.
+ * Calls Gemini Interactions API (with `thinking_level: "high"` on Gemini 4 models)
+ * and automatically falls back from Hydrogen -> Flash-Lite when Free Tier 429 rate-limit errors occur.
  */
 async function callGeminiWithFallback(
   ai: GoogleGenAI,
@@ -187,6 +207,10 @@ async function callGeminiWithFallback(
 
   for (let i = 0; i < candidates.length; i += 1) {
     const candidateModel = candidates[i];
+    const useThinking = supportsGeminiThinkingLevel(candidateModel);
+    const resolvedThinkingLevel: GeminiThinkingLevel =
+      req.thinkingLevel ?? "high";
+
     try {
       const interaction = await ai.interactions.create({
         model: candidateModel,
@@ -196,6 +220,7 @@ async function callGeminiWithFallback(
         ...(req.response_format ? { response_format: req.response_format } : {}),
         generation_config: {
           max_output_tokens: req.max_output_tokens ?? 2800,
+          ...(useThinking ? { thinking_level: resolvedThinkingLevel } : {}),
         },
       });
 
@@ -209,9 +234,13 @@ async function callGeminiWithFallback(
         });
       }
 
+      const displayModel = useThinking
+        ? `${candidateModel} (${resolvedThinkingLevel})`
+        : candidateModel;
+
       return {
         outputText: interaction.output_text?.trim() ?? "",
-        usedModel: candidateModel,
+        usedModel: displayModel,
         fellBackFrom,
       };
     } catch (error) {
@@ -227,6 +256,62 @@ async function callGeminiWithFallback(
   }
 
   throw lastError ?? new Error("Gemini API 호출에 실패했습니다.");
+}
+
+/**
+ * Multi-provider text call helper: attempts the highest-priority configured provider
+ * (Claude / ChatGPT / OpenRouter) and transparently falls back to Gemini if unavailable or failing.
+ */
+async function callSmartAgentAcrossProviders(params: {
+  ai: GoogleGenAI;
+  preferredProviders: AiProviderId[];
+  geminiFallbackModel: string;
+  thinkingLevel?: GeminiThinkingLevel;
+  systemInstruction: string;
+  prompt: string;
+  maxOutputTokens?: number;
+  taskId?: string;
+}): Promise<SafeInteractionResponse> {
+  const chosenProvider = resolveSeatProvider(params.preferredProviders);
+
+  if (chosenProvider !== "gemini") {
+    try {
+      const ext = await callExternalProvider({
+        provider: chosenProvider,
+        systemInstruction: params.systemInstruction,
+        prompt: params.prompt,
+        maxOutputTokens: params.maxOutputTokens ?? 2048,
+      });
+      if (ext.outputText.trim().length > 0) {
+        return {
+          outputText: ext.outputText,
+          usedModel: ext.modelUsed,
+        };
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      if (params.taskId) {
+        addAgentLog({
+          taskId: params.taskId,
+          agentRole: "실무 도구",
+          stepTitle: `외부 모델(${chosenProvider}) 폴백 → Gemini`,
+          content: `\`${chosenProvider}\` 호출 중 일시 오류(${reason.slice(0, 140)})가 발생해 \`${params.geminiFallbackModel}\`로 안전하게 이어서 완료했습니다.`,
+        });
+      }
+    }
+  }
+
+  return callGeminiWithFallback(
+    params.ai,
+    {
+      model: params.geminiFallbackModel,
+      system_instruction: params.systemInstruction,
+      input: params.prompt,
+      max_output_tokens: params.maxOutputTokens ?? 2048,
+      thinkingLevel: params.thinkingLevel ?? "high",
+    },
+    params.taskId
+  );
 }
 
 function parseJsonSafe<T>(text: string): T | null {
@@ -1017,6 +1102,107 @@ async function conveneEmergencyMeeting(
   );
 }
 
+/**
+ * Multi-Model Peer Cross-Check Stage:
+ * Runs two independent specialist auditors across available AI providers
+ * (Strategy/UX Auditor preferring ChatGPT -> OpenRouter -> Gemini High,
+ * Technical/Architecture Auditor preferring Claude -> OpenRouter -> Gemini High),
+ * then lets Chief PM AI merge verified improvements into the report before final Quality Review.
+ */
+async function runPeerCrossCheckStage(
+  ai: GoogleGenAI,
+  task: WorkspaceTaskRecord,
+  draftReport: string,
+  financeSummary: string
+): Promise<string> {
+  const strategySeatPrompt = [
+    `[프로젝트] ${task.id} · ${task.title} (${task.projectType})`,
+    `[대표자 원본 지시]\n${task.directive}`,
+    `\n[1차 통합 보고서 초안]\n${draftReport.slice(0, 5000)}`,
+    `\n[재무 분석]\n${financeSummary.slice(0, 1500)}`,
+    "\n위 초안에서 놓친 사용자 관점, 비즈니스/수익화 허점, 기획 누락 사항을 날카롭게 찾아 5줄 이내로 지적하고 보완 대안을 제시하세요.",
+  ].join("\n");
+
+  const techSeatPrompt = [
+    `[프로젝트] ${task.id} · ${task.title} (${task.projectType})`,
+    `[대표자 원본 지시]\n${task.directive}`,
+    `\n[1차 통합 보고서 초안]\n${draftReport.slice(0, 5000)}`,
+    "\n위 초안의 기술 구현 리스크, 엣지 케이스, 실행 불가/모호한 설계, 데이터 저장·보존·품질 관점의 결함을 5줄 이내로 날카롭게 감사하고 구체적 수정안을 제시하세요.",
+  ].join("\n");
+
+  const [strategyAudit, techAudit] = await Promise.all([
+    callSmartAgentAcrossProviders({
+      ai,
+      preferredProviders: ["openai", "openrouter", "gemini"],
+      geminiFallbackModel: task.leaderModel,
+      thinkingLevel: "high",
+      systemInstruction:
+        "당신은 하이드어웨이 랩의 독립 전략·기획 크로스체크 감사관입니다. 다른 AI가 작성한 초안을 비판적으로 교차 검증해 논리적 허점과 실행 누락을 찾아 한국어 존댓말 글머리표로 간결히 지적하세요.",
+      prompt: strategySeatPrompt,
+      maxOutputTokens: 900,
+      taskId: task.id,
+    }),
+    callSmartAgentAcrossProviders({
+      ai,
+      preferredProviders: ["anthropic", "openrouter", "gemini"],
+      geminiFallbackModel: task.leaderModel,
+      thinkingLevel: "high",
+      systemInstruction:
+        "당신은 하이드어웨이 랩의 독립 수석 아키텍트·기술 크로스체크 감사관입니다. 다른 AI가 작성한 초안의 구현 가능성·버그 위험·구조적 결함을 냉정하게 찾아 한국어 존댓말 글머리표로 구체적 개선안을 제시하세요.",
+      prompt: techSeatPrompt,
+      maxOutputTokens: 900,
+      taskId: task.id,
+    }),
+  ]);
+
+  addAgentLog({
+    taskId: task.id,
+    agentRole: "AI 팀 토론",
+    stepTitle: `멀티 AI 상호 크로스체크 감사 (${strategyAudit.usedModel} ↔ ${techAudit.usedModel})`,
+    content: [
+      `### 1. 전략·기획 교차 감사 (${strategyAudit.usedModel})`,
+      strategyAudit.outputText || "(별도 지적 없음)",
+      "",
+      `### 2. 기술·아키텍처 교차 감사 (${techAudit.usedModel})`,
+      techAudit.outputText || "(별도 지적 없음)",
+    ].join("\n"),
+  });
+
+  await sleep(STEP_DELAY_MS);
+
+  const merged = await callGeminiWithFallback(
+    ai,
+    {
+      model: task.leaderModel,
+      thinkingLevel: "high",
+      system_instruction: [
+        "당신은 하이드어웨이 랩의 총괄 PM AI입니다.",
+        "아래 2명의 독립 크로스체크 감사관이 지적한 허점과 개선안을 1차 보고서 초안에 모두 반영하여 한 단계 업그레이드된 통합 보고서를 마크다운으로 작성하세요.",
+        "보고서 상단에 '크로스체크 반영 핵심 개선점' 2~3줄을 먼저 요약해 주세요.",
+      ].join("\n"),
+      input: [
+        `[대표자 원본 지시]\n${task.directive}`,
+        `\n[1차 보고서 초안]\n${draftReport}`,
+        `\n[전략 크로스체크 감사 (${strategyAudit.usedModel})]\n${strategyAudit.outputText}`,
+        `\n[기술 크로스체크 감사 (${techAudit.usedModel})]\n${techAudit.outputText}`,
+      ].join("\n"),
+      max_output_tokens: 3400,
+    },
+    task.id
+  );
+
+  const refinedReport = merged.outputText || draftReport;
+
+  addAgentLog({
+    taskId: task.id,
+    agentRole: "총괄 PM AI",
+    stepTitle: `크로스체크 반영 통합 보고서 (${merged.usedModel})`,
+    content: refinedReport,
+  });
+
+  return refinedReport;
+}
+
 export async function runTaskOrchestration(
   taskId: string,
   tools?: OrchestrationToolContext
@@ -1037,6 +1223,19 @@ export async function runTaskOrchestration(
     );
     let currentReport = initial.draftReport;
     let currentFinance = initial.financeSummary;
+
+    const shouldRunCrossCheck =
+      task.ownerType === "ceo" &&
+      (tools?.crossCheck === true || task.mode === "deep");
+    if (shouldRunCrossCheck) {
+      await sleep(STEP_DELAY_MS);
+      currentReport = await runPeerCrossCheckStage(
+        ai,
+        task,
+        currentReport,
+        currentFinance
+      );
+    }
 
     const maxRounds = Math.max(1, Math.min(3, task.maxReviewRounds));
 
@@ -1473,28 +1672,40 @@ export async function sendProjectFollowUp(params: {
       .filter((r) => r !== params.targetAgent)
       .slice(0, desiredCount);
 
+    const roleProviderPreferences: Record<string, AiProviderId[]> = {
+      "개발 AI": ["anthropic", "openrouter", "gemini"],
+      "기획 · 리서치 AI": ["openai", "openrouter", "gemini"],
+      "마케팅 · 카피 AI": ["openai", "openrouter", "gemini"],
+      "재무 분석가 AI": ["gemini", "openai", "anthropic"],
+      "품질 리뷰어 AI": ["anthropic", "openai", "openrouter", "gemini"],
+    };
+
     const runCouncilMember = async (
       role: AgentRoleName
     ): Promise<TeamMeetingNote> => {
-      const memberRes = await callGeminiWithFallback(
+      const geminiModelForRole =
+        role === "개발 AI" || role === "품질 리뷰어 AI"
+          ? task.leaderModel
+          : task.workerModel;
+      const memberRes = await callSmartAgentAcrossProviders({
         ai,
-        {
-          model: task.workerModel,
-          system_instruction: [
-            personaGuide[role] ?? personaGuide["기획 · 리서치 AI"],
-            "지금은 대표자의 추가 요청에 대해 하이드어웨이 랩 AI 팀 긴급 실무 회의를 진행 중입니다.",
-            "당신의 전문 분야 관점에서 총괄 PM에게 보고할 핵심 의견만 4~6줄(핵심 제안, 주의할 리스크/허점, 구체적 실행 포인트)로 군더더기 없이 간결하고 날카롭게 정리하세요.",
-            "한국어 존댓말 마크다운 글머리표로 작성하세요.",
-          ].join("\n"),
-          input: [
-            baseProjectContext,
-            `\n[최근 대화 맥락]\n${historyBlock.slice(-2500)}`,
-            `\n[이번 회의 안건 — 대표자 최신 요청]\n${params.content}`,
-          ].join("\n"),
-          max_output_tokens: 700,
-        },
-        task.id
-      );
+        preferredProviders: roleProviderPreferences[role] ?? ["gemini"],
+        geminiFallbackModel: geminiModelForRole,
+        thinkingLevel: "high",
+        systemInstruction: [
+          personaGuide[role] ?? personaGuide["기획 · 리서치 AI"],
+          "지금은 대표자의 추가 요청에 대해 하이드어웨이 랩 멀티 AI 팀 실무 회의를 진행 중입니다.",
+          "당신의 전문 분야 관점에서 총괄 PM에게 보고할 핵심 의견만 4~6줄(핵심 제안, 주의할 리스크/허점, 구체적 실행 포인트)로 군더더기 없이 간결하고 날카롭게 정리하세요.",
+          "한국어 존댓말 마크다운 글머리표로 작성하세요.",
+        ].join("\n"),
+        prompt: [
+          baseProjectContext,
+          `\n[최근 대화 맥락]\n${historyBlock.slice(-2500)}`,
+          `\n[이번 회의 안건 — 대표자 최신 요청]\n${params.content}`,
+        ].join("\n"),
+        maxOutputTokens: 750,
+        taskId: task.id,
+      });
 
       return {
         role,
@@ -1504,7 +1715,7 @@ export async function sendProjectFollowUp(params: {
       };
     };
 
-    // Run in gentle 2-at-a-time staggered batches to stay friendly with Free Tier RPM limits.
+    // Run specialist council in gentle 2-at-a-time batches across configured vendors.
     for (let i = 0; i < councilRoles.length; i += 2) {
       const batch = councilRoles.slice(i, i + 2);
       const batchResults = await Promise.all(batch.map(runCouncilMember));
@@ -1514,6 +1725,38 @@ export async function sendProjectFollowUp(params: {
       }
     }
 
+    // Cross-Check Pass: Quality Reviewer audits all teammate opinions to catch contradictions or blind spots!
+    if (params.targetAgent !== "품질 리뷰어 AI" && teamNotes.length >= 2) {
+      await sleep(500);
+      const opinionsForAudit = teamNotes
+        .map((n) => `[${n.role} · ${n.modelUsed}]\n${n.opinion}`)
+        .join("\n\n");
+      const crossCheckRes = await callSmartAgentAcrossProviders({
+        ai,
+        preferredProviders: ["anthropic", "openai", "openrouter", "gemini"],
+        geminiFallbackModel: task.leaderModel,
+        thinkingLevel: "high",
+        systemInstruction: [
+          "당신은 하이드어웨이 랩의 품질 리뷰어 AI (크로스체크 감사관)입니다.",
+          "방금 팀원들이 제출한 의견들을 서로 교차 검증하여 ① 팀원 간 의견 충돌/모순점, ② 다 같이 놓친 기술·비용·UX 리스크, ③ 가장 안전하고 완성도 높은 절충안을 4~5줄로 날카롭게 정리하세요.",
+        ].join("\n"),
+        prompt: [
+          `[대표자 안건]\n${params.content}`,
+          `\n[팀원별 1차 의견]\n${opinionsForAudit}`,
+        ].join("\n"),
+        maxOutputTokens: 700,
+        taskId: task.id,
+      });
+
+      teamNotes.push({
+        role: "품질 리뷰어 AI",
+        opinion:
+          crossCheckRes.outputText?.trim() ||
+          "(팀원 의견 교차 검증 결과 특이 충돌 없음)",
+        modelUsed: `${crossCheckRes.usedModel} · 크로스체크`,
+      });
+    }
+
     const meetingSummaryMarkdown = teamNotes
       .map((n) => `### ${n.role} (${n.modelUsed})\n${n.opinion}`)
       .join("\n\n");
@@ -1521,7 +1764,7 @@ export async function sendProjectFollowUp(params: {
     addAgentLog({
       taskId: task.id,
       agentRole: params.targetAgent,
-      stepTitle: `연속 대화 · AI 팀 회의 (${teamNotes.length}명 의견 수렴)`,
+      stepTitle: `연속 대화 · 멀티 AI 크로스체크 회의 (${teamNotes.length}개 관점 수렴)`,
       content: `**안건(대표자 요청)**: ${params.content}\n\n${meetingSummaryMarkdown}`,
     });
   }
@@ -1710,8 +1953,50 @@ export async function generateOrRefinePilotApp(params: {
     ? extractHtmlStructureFingerprint(prevCleanHtml)
     : null;
 
-  const requestedModel = params.modelOverride || task.workerModel;
+  // Smart Developer AI selection:
+  // For CEO projects, default to Anthropic Claude (if configured) else Gemini 4 Hydrogen (high reasoning),
+  // rather than lightweight Flash-Lite. Guests remain on Flash-Lite via API override.
+  const requestedModel =
+    params.modelOverride ||
+    (task.ownerType === "ceo"
+      ? isProviderConfigured("anthropic")
+        ? "provider:anthropic"
+        : "gemini-4-hydrogen"
+      : task.workerModel);
   const ai = getClient();
+
+  const callCodingModel = async (
+    sysPrompt: string,
+    userPrompt: string
+  ): Promise<SafeInteractionResponse> => {
+    if (requestedModel.startsWith("provider:")) {
+      const extProvider = requestedModel.replace(
+        "provider:",
+        ""
+      ) as Exclude<AiProviderId, "gemini">;
+      return callSmartAgentAcrossProviders({
+        ai,
+        preferredProviders: [extProvider, "gemini"],
+        geminiFallbackModel: "gemini-4-hydrogen",
+        thinkingLevel: "high",
+        systemInstruction: sysPrompt,
+        prompt: userPrompt,
+        maxOutputTokens: extProvider === "anthropic" ? 16384 : 16384,
+        taskId: task.id,
+      });
+    }
+    return callGeminiWithFallback(
+      ai,
+      {
+        model: requestedModel,
+        thinkingLevel: "high",
+        system_instruction: sysPrompt,
+        input: userPrompt,
+        max_output_tokens: 32768,
+      },
+      task.id
+    );
+  };
 
   const preservationSystemRules = latestApp
     ? [
@@ -1764,38 +2049,31 @@ export async function generateOrRefinePilotApp(params: {
           .join("\n")
       : "";
 
-  const res = await callGeminiWithFallback(
-    ai,
-    {
-      model: requestedModel,
-      system_instruction: systemInstruction,
-      input: [
-        `[프로젝트 제목] ${task.title}`,
-        `[원본 지시]\n${task.directive}`,
-        task.finalReport
-          ? `\n[기획·보고서 내용]\n${task.finalReport.slice(0, 4500)}`
-          : "",
-        cumulativeHistory.historyText
-          ? `\n[지금까지의 전체 버전 누적 업데이트 이력 — 모든 이전 작업 기록을 유지해야 함]\n${cumulativeHistory.historyText}`
-          : "",
-        cumulativeHistory.cumulativeFeatures.length > 0
-          ? `\n[절대 누락 금지: 누적 구현 기능 체크리스트]\n${cumulativeHistory.cumulativeFeatures.map((f) => `- ${f}`).join("\n")}`
-          : "",
-        structuralInventoryBlock,
-        recentMessages.length > 0
-          ? `\n[최근 대표자 추가 대화]\n${recentMessages.map((m) => `[${m.senderRole}] ${m.content}`).join("\n")}`
-          : "",
-        latestApp && prevCleanHtml
-          ? `\n[이전 버전(${latestApp.versionLabel}) 전체 HTML 소스코드 (${prevCleanHtml.length.toLocaleString()}자) — 이 코드를 기반으로 기존 기능을 100% 유지하면서 아래 새 요청사항을 누적 반영하세요]\n${prevCleanHtml.slice(0, PREV_HTML_MAX_CHARS)}`
-          : "",
-        `\n[이번 앱 생성/추가 업데이트 지시]\n${params.prompt}`,
-      ]
-        .filter(Boolean)
-        .join("\n"),
-      max_output_tokens: 32768,
-    },
-    task.id
-  );
+  const buildInputText = [
+    `[프로젝트 제목] ${task.title}`,
+    `[원본 지시]\n${task.directive}`,
+    task.finalReport
+      ? `\n[기획·보고서 내용]\n${task.finalReport.slice(0, 4500)}`
+      : "",
+    cumulativeHistory.historyText
+      ? `\n[지금까지의 전체 버전 누적 업데이트 이력 — 모든 이전 작업 기록을 유지해야 함]\n${cumulativeHistory.historyText}`
+      : "",
+    cumulativeHistory.cumulativeFeatures.length > 0
+      ? `\n[절대 누락 금지: 누적 구현 기능 체크리스트]\n${cumulativeHistory.cumulativeFeatures.map((f) => `- ${f}`).join("\n")}`
+      : "",
+    structuralInventoryBlock,
+    recentMessages.length > 0
+      ? `\n[최근 대표자 추가 대화]\n${recentMessages.map((m) => `[${m.senderRole}] ${m.content}`).join("\n")}`
+      : "",
+    latestApp && prevCleanHtml
+      ? `\n[이전 버전(${latestApp.versionLabel}) 전체 HTML 소스코드 (${prevCleanHtml.length.toLocaleString()}자) — 이 코드를 기반으로 기존 기능을 100% 유지하면서 아래 새 요청사항을 누적 반영하세요]\n${prevCleanHtml.slice(0, PREV_HTML_MAX_CHARS)}`
+      : "",
+    `\n[이번 앱 생성/추가 업데이트 지시]\n${params.prompt}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const res = await callCodingModel(systemInstruction, buildInputText);
 
   let usedModel = res.usedModel;
   let parsed = extractGeneratedHtml(res.outputText);
@@ -1824,38 +2102,35 @@ export async function generateOrRefinePilotApp(params: {
 
     if (!finalAudit.passed) {
       recoveryTriggered = true;
-      const recoveryRes = await callGeminiWithFallback(
-        ai,
-        {
-          model: requestedModel,
-          system_instruction: [
-            systemInstruction,
-            "",
-            "=== [긴급 자동 복구 지시: 기존 기능 누락 감지됨] ===",
-            "방금 생성한 새 버전 코드에서 이전 버전의 기존 기능·함수·UI 요소가 누락되었거나 생략 주석이 발견되었습니다.",
-            "아래 [이전 버전 전체 HTML]의 모든 기존 기능·UI·JS 함수를 100% 복원한 뒤, [이번 새 업데이트 시안]의 신규 기능까지 빠짐없이 하나로 병합한 완전한 단일 HTML5 파일을 다시 출력하세요.",
-            "어떠한 생략 주석도 절대 금지하며, 누락 목록에 적힌 기존 기능·함수·UI를 모두 되살려야 합니다.",
-          ].join("\n"),
-          input: [
-            `[누락 검증 실패 사유]\n${finalAudit.reasons.map((r) => `- ${r}`).join("\n")}`,
-            finalAudit.missingFunctions.length > 0
-              ? `\n[반드시 복원해야 할 누락 JS 함수]\n${finalAudit.missingFunctions.slice(0, 40).join(", ")}`
-              : "",
-            finalAudit.missingIds.length > 0
-              ? `\n[반드시 복원해야 할 누락 UI ID]\n${finalAudit.missingIds.slice(0, 40).join(", ")}`
-              : "",
-            finalAudit.missingLabels.length > 0
-              ? `\n[반드시 복원해야 할 누락 버튼/탭]\n${finalAudit.missingLabels.slice(0, 30).join(" | ")}`
-              : "",
-            `\n[원래 이번 업데이트 지시]\n${params.prompt}`,
-            `\n[이전 버전(${latestApp.versionLabel}) 전체 HTML — 이 코드의 기존 기능을 100% 보존할 것]\n${prevCleanHtml.slice(0, PREV_HTML_MAX_CHARS)}`,
-            `\n[방금 생성된 새 버전 시안 — 여기서 새로 추가된 기능/개선점을 뽑아 위 기존 코드에 병합할 것]\n${stripSandboxedShim(rawHtml).slice(0, PREV_HTML_MAX_CHARS)}`,
-          ]
-            .filter(Boolean)
-            .join("\n"),
-          max_output_tokens: 32768,
-        },
-        task.id
+      const recoverySysPrompt = [
+        systemInstruction,
+        "",
+        "=== [긴급 자동 복구 지시: 기존 기능 누락 감지됨] ===",
+        "방금 생성한 새 버전 코드에서 이전 버전의 기존 기능·함수·UI 요소가 누락되었거나 생략 주석이 발견되었습니다.",
+        "아래 [이전 버전 전체 HTML]의 모든 기존 기능·UI·JS 함수를 100% 복원한 뒤, [이번 새 업데이트 시안]의 신규 기능까지 빠짐없이 하나로 병합한 완전한 단일 HTML5 파일을 다시 출력하세요.",
+        "어떠한 생략 주석도 절대 금지하며, 누락 목록에 적힌 기존 기능·함수·UI를 모두 되살려야 합니다.",
+      ].join("\n");
+      const recoveryUserPrompt = [
+        `[누락 검증 실패 사유]\n${finalAudit.reasons.map((r) => `- ${r}`).join("\n")}`,
+        finalAudit.missingFunctions.length > 0
+          ? `\n[반드시 복원해야 할 누락 JS 함수]\n${finalAudit.missingFunctions.slice(0, 40).join(", ")}`
+          : "",
+        finalAudit.missingIds.length > 0
+          ? `\n[반드시 복원해야 할 누락 UI ID]\n${finalAudit.missingIds.slice(0, 40).join(", ")}`
+          : "",
+        finalAudit.missingLabels.length > 0
+          ? `\n[반드시 복원해야 할 누락 버튼/탭]\n${finalAudit.missingLabels.slice(0, 30).join(" | ")}`
+          : "",
+        `\n[원래 이번 업데이트 지시]\n${params.prompt}`,
+        `\n[이전 버전(${latestApp.versionLabel}) 전체 HTML — 이 코드의 기존 기능을 100% 보존할 것]\n${prevCleanHtml.slice(0, PREV_HTML_MAX_CHARS)}`,
+        `\n[방금 생성된 새 버전 시안 — 여기서 새로 추가된 기능/개선점을 뽑아 위 기존 코드에 병합할 것]\n${stripSandboxedShim(rawHtml).slice(0, PREV_HTML_MAX_CHARS)}`,
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const recoveryRes = await callCodingModel(
+        recoverySysPrompt,
+        recoveryUserPrompt
       );
 
       const recoveredParsed = extractGeneratedHtml(recoveryRes.outputText);

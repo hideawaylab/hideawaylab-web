@@ -123,6 +123,7 @@ export async function POST(request: Request) {
   let rawLeaderModel = "";
   let rawWorkerModel = "";
   let rawMaxRounds: unknown = 2;
+  let rawCrossCheck: unknown = true;
   let referenceUrls: string[] = [];
   let attachment: UploadedAttachment | null = null;
 
@@ -138,6 +139,8 @@ export async function POST(request: Request) {
       rawLeaderModel = String(formData.get("leaderModel") ?? "");
       rawWorkerModel = String(formData.get("workerModel") ?? "");
       rawMaxRounds = formData.get("maxReviewRounds");
+      const ccVal = formData.get("crossCheck");
+      rawCrossCheck = ccVal === null ? true : String(ccVal) !== "false";
       referenceUrls = parseUrlList(String(formData.get("referenceUrls") ?? ""));
 
       const fileEntry = formData.get("attachment");
@@ -187,6 +190,7 @@ export async function POST(request: Request) {
         leaderModel?: unknown;
         workerModel?: unknown;
         maxReviewRounds?: unknown;
+        crossCheck?: unknown;
         referenceUrls?: unknown;
       };
       rawDirective =
@@ -201,6 +205,7 @@ export async function POST(request: Request) {
       rawWorkerModel =
         typeof payload.workerModel === "string" ? payload.workerModel : "";
       rawMaxRounds = payload.maxReviewRounds;
+      rawCrossCheck = payload.crossCheck !== false;
       if (Array.isArray(payload.referenceUrls)) {
         referenceUrls = payload.referenceUrls
           .filter((u): u is string => typeof u === "string")
@@ -308,6 +313,7 @@ export async function POST(request: Request) {
   const completed = await runTaskOrchestration(created.id, {
     attachment,
     referenceUrls,
+    crossCheck: !isGuest && Boolean(rawCrossCheck),
   });
 
   const guestQuota =

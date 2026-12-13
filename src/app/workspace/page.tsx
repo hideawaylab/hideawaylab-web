@@ -5,6 +5,7 @@ import {
   type PipelineType,
 } from "@/lib/db";
 import { isGeminiConfigured } from "@/lib/ai-orchestrator";
+import { getProviderStatuses } from "@/lib/ai-providers";
 import { siteConfig } from "@/config/site";
 import { WorkspaceDashboard } from "@/components/workspace/WorkspaceDashboard";
 import { WorkspaceLoginForm } from "@/components/workspace/WorkspaceLoginForm";
@@ -23,6 +24,7 @@ export default async function WorkspacePage({
     pipeline === "youtube" ? "youtube" : "app";
 
   const actor = await getWorkspaceActor();
+  const providerStatuses = getProviderStatuses();
 
   if (actor?.kind === "ceo") {
     const initialTasks = listTasksWithLogs({ ownerType: "ceo" });
@@ -32,6 +34,7 @@ export default async function WorkspacePage({
         ceoEmail={actor.email}
         initialPipeline={initialPipeline}
         initialTasks={initialTasks}
+        providerStatuses={providerStatuses}
         hasGeminiApiKey={isGeminiConfigured()}
       />
     );
@@ -46,6 +49,7 @@ export default async function WorkspacePage({
         guestQuota={guestQuota}
         initialPipeline={initialPipeline}
         initialTasks={initialTasks}
+        providerStatuses={providerStatuses}
         hasGeminiApiKey={isGeminiConfigured()}
       />
     );

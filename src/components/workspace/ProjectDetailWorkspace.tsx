@@ -41,6 +41,7 @@ import { logoutAction } from "@/app/workspace/actions";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { SandboxedAppFrame } from "@/components/apps/SandboxedAppFrame";
 import { stripSandboxedShim } from "@/lib/app-html";
+import type { ProviderStatusInfo } from "@/lib/ai-providers";
 import type {
   AgentRoleName,
   GeneratedAppRecord,
@@ -74,6 +75,7 @@ interface ProjectDetailWorkspaceProps {
   mode: "authenticated" | "guest" | "preview";
   ceoEmail?: string;
   guestQuota?: GuestQuotaStatus | null;
+  providerStatuses?: ProviderStatusInfo[];
   initialTask: WorkspaceTaskRecord;
   initialMessages: ProjectMessageRecord[];
   initialApps: GeneratedAppRecord[];
@@ -85,6 +87,7 @@ export function ProjectDetailWorkspace({
   mode,
   ceoEmail,
   guestQuota = null,
+  providerStatuses = [],
   initialTask,
   initialMessages,
   initialApps,
@@ -95,6 +98,16 @@ export function ProjectDetailWorkspace({
   const isCeo = mode === "authenticated";
   const isGuest = mode === "guest";
   const isAuthenticated = isCeo || isGuest;
+
+  const isClaudeConnected = providerStatuses.some(
+    (p) => p.id === "anthropic" && p.configured
+  );
+  const isOpenAiConnected = providerStatuses.some(
+    (p) => p.id === "openai" && p.configured
+  );
+  const isOpenRouterConnected = providerStatuses.some(
+    (p) => p.id === "openrouter" && p.configured
+  );
 
   const [task, setTask] = useState<WorkspaceTaskRecord>(initialTask);
   const [messages, setMessages] =
@@ -116,9 +129,15 @@ export function ProjectDetailWorkspace({
   const [isSendingChat, setIsSendingChat] = useState(false);
   const [busyProposalId, setBusyProposalId] = useState<number | null>(null);
 
-  // App Builder state
+  // App Builder state — default CEO coding to Claude (if connected) else Gemini 4 Hydrogen (High reasoning)
   const [appPrompt, setAppPrompt] = useState("");
-  const [appModel, setAppModel] = useState<string>("gemini-3.5-flash-lite");
+  const [appModel, setAppModel] = useState<string>(
+    isGuest
+      ? "gemini-3.5-flash-lite"
+      : isClaudeConnected
+        ? "provider:anthropic"
+        : "gemini-4-hydrogen"
+  );
   const [isGeneratingApp, setIsGeneratingApp] = useState(false);
   const [appViewport, setAppViewport] = useState<"desktop" | "mobile">(
     "desktop"
@@ -1502,24 +1521,51 @@ export function ProjectDetailWorkspace({
                     </span>
                   </div>
                   <label className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-black/40 px-2.5 py-1 text-xs text-zinc-400">
-                    <span>생성 모델</span>
+                    <span>개발 AI 모델</span>
                     <select
                       value={appModel}
-                      disabled={isGeneratingApp}
+                      disabled={isGeneratingApp || isGuest}
                       onChange={(e) => setAppModel(e.target.value)}
-                      className="bg-transparent font-medium text-zinc-100 focus:outline-none"
+                      className="bg-transparent font-medium text-zinc-100 focus:outline-none disabled:opacity-60"
                     >
-                      <option
-                        value="gemini-3.5-flash-lite"
-                        className="bg-[#101217]"
-                      >
-                        Flash-Lite (무료 안정 · 추천)
-                      </option>
                       <option
                         value="gemini-4-hydrogen"
                         className="bg-[#101217]"
                       >
-                        Hydrogen (고품질 · 429 자동 폴백)
+                        Gemini 4 Hydrogen High (무료 최상위 · 429 폴백)
+                      </option>
+                      <option
+                        value="provider:anthropic"
+                        disabled={!isClaudeConnected}
+                        className="bg-[#101217]"
+                      >
+                        Claude 코딩 전담 ({isClaudeConnected ? "연결됨 · 추천" : "API 키 미연결"})
+                      </option>
+                      <option
+                        value="provider:openai"
+                        disabled={!isOpenAiConnected}
+                        className="bg-[#101217]"
+                      >
+                        ChatGPT OpenAI ({isOpenAiConnected ? "연결됨" : "API 키 미연결"})
+                      </option>
+                      <option
+                        value="provider:openrouter"
+                        disabled={!isOpenRouterConnected}
+                        className="bg-[#101217]"
+                      >
+                        OpenRouter ({isOpenRouterConnected ? "연결됨" : "API 키 미연결"})
+                      </option>
+                      <option
+                        value="gemini-4-neon"
+                        className="bg-[#101217]"
+                      >
+                        Gemini 4 Neon High (유료 Paid 전용)
+                      </option>
+                      <option
+                        value="gemini-3.5-flash-lite"
+                        className="bg-[#101217]"
+                      >
+                        Flash-Lite (초고속 무료)
                       </option>
                     </select>
                   </label>

@@ -30,6 +30,7 @@ import {
 import { BrandMark } from "@/components/Navbar";
 import { logoutAction } from "@/app/workspace/actions";
 import { ProjectDetailWorkspace } from "./ProjectDetailWorkspace";
+import type { ProviderStatusInfo } from "@/lib/ai-providers";
 import type {
   GuestQuotaStatus,
   LeaderModelId,
@@ -115,6 +116,7 @@ interface WorkspaceDashboardProps {
   mode: "authenticated" | "guest" | "preview";
   ceoEmail?: string;
   guestQuota?: GuestQuotaStatus | null;
+  providerStatuses?: ProviderStatusInfo[];
   initialPipeline?: PipelineType;
   initialTasks?: WorkspaceTaskRecord[];
   hasGeminiApiKey?: boolean;
@@ -125,6 +127,7 @@ export function WorkspaceDashboard({
   mode,
   ceoEmail,
   guestQuota: initialGuestQuota = null,
+  providerStatuses = [],
   initialPipeline = "app",
   initialTasks = [],
   hasGeminiApiKey = false,
@@ -160,6 +163,7 @@ export function WorkspaceDashboard({
   const [workerModel, setWorkerModel] = useState<WorkerModelId>(
     "gemini-3.5-flash-lite"
   );
+  const [crossCheckEnabled, setCrossCheckEnabled] = useState<boolean>(isCeo);
   const [maxReviewRounds, setMaxReviewRounds] = useState<number>(2);
   const [referenceUrlsInput, setReferenceUrlsInput] = useState("");
   const [attachedFile, setAttachedFile] = useState<File | null>(null);
@@ -286,6 +290,7 @@ export function WorkspaceDashboard({
       formData.append("leaderModel", leaderModel);
       formData.append("workerModel", workerModel);
       formData.append("maxReviewRounds", String(maxReviewRounds));
+      formData.append("crossCheck", String(isCeo && crossCheckEnabled));
       if (referenceUrlsInput.trim()) {
         formData.append("referenceUrls", referenceUrlsInput.trim());
       }
@@ -445,6 +450,43 @@ export function WorkspaceDashboard({
       </header>
 
       <main className="mx-auto max-w-6xl space-y-6 px-6 py-8">
+        {/* Multi-AI Cross-Check Provider Status Strip (CEO view) */}
+        {isCeo && providerStatuses.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/10 bg-[#0e1117]/90 px-4 py-3 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono text-[11px] font-semibold text-zinc-400">
+                MULTI-AI ENGINE
+              </span>
+              {providerStatuses.map((p) => (
+                <span
+                  key={p.id}
+                  title={`${p.label} (${p.defaultModel}) · ${p.tierNote}${p.configured ? "" : ` — 서버 .env.local에 ${p.envKeyName} 추가 시 자동 연결`}`}
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                    p.configured
+                      ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
+                      : "border-white/10 bg-white/[0.03] text-zinc-500"
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      p.configured ? "bg-emerald-400" : "bg-zinc-600"
+                    }`}
+                  />
+                  <span>{p.shortLabel}</span>
+                  <span className="text-[10px] opacity-80">
+                    {p.configured ? "연결됨" : "미연결"}
+                  </span>
+                </span>
+              ))}
+            </div>
+            <span className="text-[11px] text-zinc-500">
+              {providerStatuses.filter((p) => p.configured).length >= 2
+                ? "이종 AI 모델 상호 크로스체크 활성화 중"
+                : "0원 모드: Gemini High 독립 감사관 크로스체크 가동 (타사 키 추가 시 자동 3사 토론)"}
+            </span>
+          </div>
+        )}
+
         {isAuthenticated && !hasGeminiApiKey && (
           <div className="flex items-start gap-3 rounded-2xl border border-amber-400/30 bg-amber-500/10 p-4 text-xs leading-relaxed text-amber-200">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
@@ -611,14 +653,14 @@ export function WorkspaceDashboard({
                 <span className="text-rose-300">PM·리뷰어</span>
                 <select
                   value={leaderModel}
-                  disabled={isSubmitting}
+                  disabled={isSubmitting || isGuest}
                   onChange={(e) =>
                     setLeaderModel(e.target.value as LeaderModelId)
                   }
-                  className="bg-transparent font-medium text-white focus:outline-none"
+                  className="bg-transparent font-medium text-white focus:outline-none disabled:opacity-60"
                 >
                   <option value="gemini-4-hydrogen" className="bg-[#101217]">
-                    Hydrogen (기본 · 429 자동 폴백)
+                    Hydrogen High (무료 최상위 · 429 폴백)
                   </option>
                   <option
                     value="gemini-3.5-flash-lite"
@@ -632,14 +674,35 @@ export function WorkspaceDashboard({
                   >
                     3.1 Flash-Lite (무료 · 경량)
                   </option>
-                  <option value="gemini-4-argon" className="bg-[#101217]">
-                    Argon (유료 전용)
-                  </option>
                   <option value="gemini-4-neon" className="bg-[#101217]">
-                    Neon (유료 전용)
+                    Gemini 4 Neon High (유료 Paid 전용)
+                  </option>
+                  <option value="gemini-4-argon" className="bg-[#101217]">
+                    Gemini 4 Argon (유료 Paid 전용)
                   </option>
                 </select>
               </label>
+
+              {isCeo && (
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => setCrossCheckEnabled((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 font-medium transition ${
+                    crossCheckEnabled
+                      ? "border-indigo-400/45 bg-indigo-500/20 text-indigo-100"
+                      : "border-white/10 bg-black/30 text-zinc-400 hover:text-zinc-200"
+                  }`}
+                  title="켜면 1차 보고서 작성 후 전략·기술 독립 감사 AI(ChatGPT/Claude/OpenRouter/Gemini High)가 서로 크로스체크한 뒤 최종 통합합니다."
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  <span>
+                    {crossCheckEnabled
+                      ? "크로스체크 감사 ON"
+                      : "크로스체크 감사 OFF"}
+                  </span>
+                </button>
+              )}
 
               <label className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-black/30 px-2.5 py-1.5 text-zinc-400">
                 <span>실무 4인</span>
