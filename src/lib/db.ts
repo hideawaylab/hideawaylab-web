@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { AppLayerBlueprint } from "./app-layers";
+import type { AppQaReport } from "./app-qa";
 
 export type ProjectType = "general" | "app" | "youtube";
 export type PipelineType = "app" | "youtube";
@@ -98,6 +100,8 @@ export interface GeneratedAppRecord {
   appName: string;
   summary: string;
   featureManifest: string[];
+  layers: AppLayerBlueprint | null;
+  qaReport: AppQaReport | null;
   htmlCode: string;
   isPublished: boolean;
   promptUsed: string;
@@ -207,6 +211,8 @@ interface RawAppRow {
   app_name: string;
   summary: string;
   feature_manifest: string | null;
+  layers_json: string | null;
+  qa_report_json: string | null;
   html_code: string;
   is_published: number;
   prompt_used: string;
@@ -308,6 +314,8 @@ function getDb(): DatabaseSync {
       app_name TEXT NOT NULL,
       summary TEXT NOT NULL,
       feature_manifest TEXT,
+      layers_json TEXT,
+      qa_report_json TEXT,
       html_code TEXT NOT NULL,
       is_published INTEGER NOT NULL DEFAULT 0,
       prompt_used TEXT NOT NULL,
@@ -429,6 +437,14 @@ function getDb(): DatabaseSync {
     {
       name: "feature_manifest",
       sql: "ALTER TABLE generated_apps ADD COLUMN feature_manifest TEXT",
+    },
+    {
+      name: "layers_json",
+      sql: "ALTER TABLE generated_apps ADD COLUMN layers_json TEXT",
+    },
+    {
+      name: "qa_report_json",
+      sql: "ALTER TABLE generated_apps ADD COLUMN qa_report_json TEXT",
     },
   ]);
 
@@ -553,6 +569,16 @@ function parseFeatureManifest(raw: string | null): string[] {
   }
 }
 
+function parseJsonObject<T>(raw: string | null): T | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as T) : null;
+  } catch {
+    return null;
+  }
+}
+
 function mapAppRow(row: RawAppRow): GeneratedAppRecord {
   return {
     id: row.id,
@@ -563,6 +589,8 @@ function mapAppRow(row: RawAppRow): GeneratedAppRecord {
     appName: row.app_name,
     summary: row.summary,
     featureManifest: parseFeatureManifest(row.feature_manifest),
+    layers: parseJsonObject<AppLayerBlueprint>(row.layers_json),
+    qaReport: parseJsonObject<AppQaReport>(row.qa_report_json),
     htmlCode: row.html_code,
     isPublished: row.is_published === 1,
     promptUsed: row.prompt_used,
@@ -948,6 +976,8 @@ export function createGeneratedAppVersion(params: {
   appName: string;
   summary: string;
   featureManifest?: string[];
+  layers?: AppLayerBlueprint | null;
+  qaReport?: AppQaReport | null;
   htmlCode: string;
   promptUsed: string;
   modelUsed: string;
@@ -991,13 +1021,16 @@ export function createGeneratedAppVersion(params: {
     params.featureManifest && params.featureManifest.length > 0
       ? JSON.stringify(params.featureManifest)
       : null;
+  const layersJson = params.layers ? JSON.stringify(params.layers) : null;
+  const qaReportJson = params.qaReport ? JSON.stringify(params.qaReport) : null;
 
   const result = db
     .prepare(
       `INSERT INTO generated_apps (
-        task_id, version, version_label, slug, app_name, summary, feature_manifest, html_code,
+        task_id, version, version_label, slug, app_name, summary, feature_manifest,
+        layers_json, qa_report_json, html_code,
         is_published, prompt_used, model_used, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       params.taskId,
@@ -1007,6 +1040,8 @@ export function createGeneratedAppVersion(params: {
       params.appName,
       params.summary,
       manifestJson,
+      layersJson,
+      qaReportJson,
       params.htmlCode,
       params.isPublished ? 1 : 0,
       params.promptUsed,

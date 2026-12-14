@@ -1614,10 +1614,10 @@ export function ProjectDetailWorkspace({
                       disabled={isGeneratingApp || !hasGeminiApiKey}
                       onClick={() => void handleGenerateApp(undefined, { fresh: true })}
                       className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-white/8 px-3.5 py-2.5 text-xs font-medium text-zinc-200 transition hover:bg-white/15 disabled:opacity-50"
-                      title="이전 버전 코드를 버리고 기획서 기반으로 처음부터 새로 생성"
+                      title="기획서 기반으로 최신 레이어드 모듈 아키텍처로 처음부터 새로 생성"
                     >
                       <RefreshCw className="h-3.5 w-3.5" />
-                      <span>새로 생성</span>
+                      <span>레이어드 새로 생성</span>
                     </button>
                   )}
                 </div>
@@ -1729,8 +1729,69 @@ export function ProjectDetailWorkspace({
                         <span className="font-mono text-[10px] text-zinc-500">
                           {activeApp.modelUsed}
                         </span>
+                        {activeApp.qaReport?.passed && (
+                          <span
+                            className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-200"
+                            title={`문법 에러 0 · 실행 에러 0 · 인터랙션 요소 ${activeApp.qaReport.interactiveElementCount}개 · 시도 ${activeApp.qaReport.attemptsUsed}회`}
+                          >
+                            <CheckCircle2 className="h-3 w-3" />
+                            QA 통과 (문법·실행 0에러)
+                          </span>
+                        )}
+                        {activeApp.layers && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-indigo-400/35 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-medium text-indigo-200">
+                            레이어드 · {activeApp.layers.layers.length}개 독립 레이어
+                          </span>
+                        )}
                       </div>
                       <p className="text-xs text-zinc-400">{activeApp.summary}</p>
+                      {activeApp.layers && (
+                        <div className="mt-2 flex flex-wrap items-center gap-1.5 pt-1">
+                          <span className="rounded-md border border-white/10 bg-white/5 px-2 py-0.5 font-mono text-[10px] text-zinc-400">
+                            L0 코어 쉘·저장소
+                          </span>
+                          {activeApp.layers.layers.map((layer) => {
+                            const isUpdated =
+                              activeApp.qaReport?.layerSummary?.updatedLayerIds.includes(
+                                layer.id
+                              );
+                            const isAdded =
+                              activeApp.qaReport?.layerSummary?.addedLayerIds.includes(
+                                layer.id
+                              );
+                            const isLocked =
+                              activeApp.qaReport?.layerSummary?.untouchedLayerIds.includes(
+                                layer.id
+                              );
+                            return (
+                              <span
+                                key={layer.id}
+                                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] ${
+                                  isAdded
+                                    ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
+                                    : isUpdated
+                                      ? "border-amber-400/40 bg-amber-500/15 text-amber-200"
+                                      : "border-indigo-400/25 bg-indigo-500/10 text-indigo-200"
+                                }`}
+                                title={`레이어 ID: ${layer.id} · 최종 수정: ${layer.versionTag}`}
+                              >
+                                <span>
+                                  {layer.icon} {layer.name}
+                                </span>
+                                <span className="font-mono text-[9px] opacity-80">
+                                  {isAdded
+                                    ? "신규"
+                                    : isUpdated
+                                      ? "수정됨"
+                                      : isLocked
+                                        ? "원본 잠금"
+                                        : layer.versionTag}
+                                </span>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">

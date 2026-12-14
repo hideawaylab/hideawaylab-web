@@ -40,6 +40,16 @@ import {
   type AiProviderId,
   type GeminiThinkingLevel,
 } from "./ai-providers";
+import {
+  composeLayeredAppHtml,
+  mergeLayerPatch,
+  normalizeFeatureLayers,
+  sanitizeAccentColor,
+  type AppFeatureLayer,
+  type AppLayerBlueprint,
+  type LayerPatchMergeResult,
+} from "./app-layers";
+import { runAppQaGate, type AppQaReport } from "./app-qa";
 
 export const ALLOWED_LEADER_MODELS: readonly LeaderModelId[] = [
   "gemini-4-hydrogen",
@@ -1913,11 +1923,41 @@ function formatPreservationAuditNote(
   return `${prefix} · 코드 유지율 ${pctLen}%, 기존 함수 ${pctFn}%, 기존 UI ID ${pctId}%`;
 }
 
+interface LayeredBuildJson {
+  appName?: string;
+  tagline?: string;
+  summary?: string;
+  accentColor?: string;
+  sharedStateKey?: string;
+  themeCss?: string;
+  layers?: Array<Partial<AppFeatureLayer>>;
+  touchedLayers?: Array<Partial<AppFeatureLayer>>;
+  removeLayerIds?: string[];
+}
+
+function formatQaErrorsForPrompt(qa: AppQaReport): string {
+  return [
+    ...qa.syntaxErrors.map((e) => `[문법 오류] ${e}`),
+    ...qa.runtimeErrors.map((e) => `[실행 오류] ${e}`),
+    ...qa.reflectionErrors.map((e) => `[반영 검증 실패] ${e}`),
+  ].join("\n");
+}
+
+function formatQaSummaryLine(qa: AppQaReport): string {
+  const arch = qa.architecture === "layered" ? "레이어드 모듈" : "단일 HTML";
+  const layerNote = qa.layerSummary
+    ? ` · 레이어 ${qa.layerSummary.totalLayers}개 (수정 ${qa.layerSummary.updatedLayerIds.length}, 신규 ${qa.layerSummary.addedLayerIds.length}, 잠금 보존 ${qa.layerSummary.untouchedLayerIds.length})`
+    : "";
+  return `✅ QA 통과 (${arch} · 문법 0에러 · 런타임 0에러 · 인터랙션 ${qa.interactiveElementCount}개${layerNote} · 시도 ${qa.attemptsUsed}회)`;
+}
+
 /**
- * Built-in Hideaway App Builder: generates or refines a complete single-file interactive HTML web app.
- * Enforces project-wide additive preservation: passes the full previous HTML (untruncated),
- * cumulative version history & feature manifest, strict non-omission rules, and runs a
- * deterministic post-build preservation audit with automatic merge-recovery retry if features were dropped.
+ * Built-in Hideaway App Builder (Phase C: Layered Architecture + Automated V8 QA Gate):
+ * - New apps & already-layered apps build/patch isolated Feature Layers on top of Layer 0 Core Shell,
+ *   locking untouched layers byte-for-byte so fixing one feature NEVER breaks another.
+ * - Every build (layered or legacy monolithic) MUST pass the 3-Stage QA Gate
+ *   (V8 JS Syntax -> Isolated Runtime Smoke -> Actual Change Reflection Diff)
+ *   with up to 2 automatic repair retries before any revision is created or published.
  */
 export async function generateOrRefinePilotApp(params: {
   taskId: string;
@@ -1953,6 +1993,13 @@ export async function generateOrRefinePilotApp(params: {
     ? extractHtmlStructureFingerprint(prevCleanHtml)
     : null;
 
+  const nextVersionLabelPreview =
+    params.versionLabel?.trim() ||
+    computeNextVersionLabel(
+      existingApps[0]?.versionLabel ?? null,
+      latestApp ? "major" : "major"
+    );
+
   // Smart Developer AI selection:
   // For CEO projects, default to Anthropic Claude (if configured) else Gemini 4 Hydrogen (high reasoning),
   // rather than lightweight Flash-Lite. Guests remain on Flash-Lite via API override.
@@ -1967,7 +2014,8 @@ export async function generateOrRefinePilotApp(params: {
 
   const callCodingModel = async (
     sysPrompt: string,
-    userPrompt: string
+    userPrompt: string,
+    jsonMode = false
   ): Promise<SafeInteractionResponse> => {
     if (requestedModel.startsWith("provider:")) {
       const extProvider = requestedModel.replace(
@@ -1981,7 +2029,7 @@ export async function generateOrRefinePilotApp(params: {
         thinkingLevel: "high",
         systemInstruction: sysPrompt,
         prompt: userPrompt,
-        maxOutputTokens: extProvider === "anthropic" ? 16384 : 16384,
+        maxOutputTokens: 16384,
         taskId: task.id,
       });
     }
@@ -1992,11 +2040,291 @@ export async function generateOrRefinePilotApp(params: {
         thinkingLevel: "high",
         system_instruction: sysPrompt,
         input: userPrompt,
+        ...(jsonMode
+          ? {
+              response_format: {
+                type: "text",
+                mime_type: "application/json",
+                schema: {
+                  type: "object",
+                  properties: {
+                    appName: { type: "string" },
+                    tagline: { type: "string" },
+                    summary: { type: "string" },
+                    accentColor: { type: "string" },
+                    sharedStateKey: { type: "string" },
+                    themeCss: { type: "string" },
+                    layers: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        properties: {
+                          id: { type: "string" },
+                          name: { type: "string" },
+                          icon: { type: "string" },
+                          order: { type: "number" },
+                          html: { type: "string" },
+                          css: { type: "string" },
+                          js: { type: "string" },
+                        },
+                        required: ["id", "name", "html", "js"],
+                      },
+                    },
+                    touchedLayers: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        properties: {
+                          id: { type: "string" },
+                          name: { type: "string" },
+                          icon: { type: "string" },
+                          order: { type: "number" },
+                          html: { type: "string" },
+                          css: { type: "string" },
+                          js: { type: "string" },
+                        },
+                        required: ["id", "name", "html", "js"],
+                      },
+                    },
+                    removeLayerIds: {
+                      type: "array",
+                      items: { type: "string" },
+                    },
+                  },
+                },
+              },
+            }
+          : {}),
         max_output_tokens: 32768,
       },
       task.id
     );
   };
+
+  // === PATH A: LAYERED MODULE ARCHITECTURE (for brand-new/fresh builds OR already-layered apps) ===
+  const shouldUseLayeredMode = !latestApp || Boolean(latestApp.layers);
+
+  if (shouldUseLayeredMode) {
+    const prevBlueprint = latestApp?.layers ?? null;
+    const isPatchingExistingLayers = Boolean(prevBlueprint);
+    const allowLayerRemoval =
+      /(삭제|제거|없애|빼줘|지워|remove|delete)/i.test(params.prompt);
+
+    const layeredSysPrompt = [
+      "당신은 하이드어웨이 랩의 수석 아키텍트 & 풀스택 개발 AI입니다.",
+      "앱을 단일 통짜 코드가 아니라 **독립된 기능 레이어(Layered Modules)**로 설계해 JSON만 출력하세요. (설명문/마크다운 금지, 순수 JSON만 출력)",
+      "",
+      "레이어 실행 환경 규약 (Layer 0 코어 쉘이 자동 제공):",
+      "- 각 레이어의 `html`은 `<section id=\"hl-layer-{id}\">` 안에 렌더링됩니다.",
+      "- 각 레이어의 `js`는 `(function(root, store, bus, api) { ... })` 안에서 독립 실행됩니다.",
+      "  * `root`: 이 레이어 전용 DOM 컨테이너 (`root.querySelector(...)`로 내부 요소를 안전하게 찾으세요! 다른 레이어 DOM을 직접 건드리지 마세요.)",
+      "  * `store.get(subKey, defaultValue)` / `store.set(subKey, value)` / `store.remove(subKey)`: 버전이 올라가도 유지되는 영구 저장소 (사용자 입력·목록·설정은 반드시 `store.set`으로 즉시 저장하고, 최초 방문 시 `store.get(key, null) === null`일 때만 한국어 샘플 데이터 2~3개를 채우세요!)",
+      "  * `bus.emit(event, payload)` / `bus.on(event, fn)`: 레이어 간 안전한 이벤트 통신",
+      "  * `api.switchTo(layerId)`: 다른 레이어 탭으로 전환",
+      "- 모든 버튼·폼·추가/수정/삭제·필터·계산이 100% 실제 동작하게 작성하고, JS 문법 오류나 미정의 변수 참조가 단 1건도 없어야 합니다.",
+      isPatchingExistingLayers
+        ? [
+            "",
+            "=== [레이어 패치 절대 규칙: 건드리지 않는 레이어는 출력하지 마세요!] ===",
+            "1. 아래 [기존 레이어 목록]에서 수정할 필요가 없는 레이어는 절대 `touchedLayers`에 넣지 마세요! 서버가 기존 레이어를 1바이트도 바꾸지 않고 잠금 보존합니다.",
+            "2. 오직 이번 요청에 해당하는 **수정 대상 레이어 1~2개** 또는 **새로 추가할 레이어**만 `touchedLayers` 배열에 담아 출력하세요.",
+            "3. 기존 레이어를 수정할 때는 해당 레이어의 기존 `id`를 그대로 유지하고, 레이어 안의 기존 기능은 유지한 채 요청사항을 반영하세요.",
+            "4. 출력 JSON 형식: `{ \"summary\": \"변경 요약\", \"touchedLayers\": [{ \"id\": \"...\", \"name\": \"...\", \"icon\": \"...\", \"html\": \"...\", \"css\": \"...\", \"js\": \"...\" }], \"removeLayerIds\": [] }`",
+          ].join("\n")
+        : [
+            "",
+            "=== [신규 레이어드 앱 설계 규칙] ===",
+            "1. 앱의 핵심 기능을 **2~4개의 독립된 기능 레이어**로 깔끔하게 분리해 `layers` 배열에 작성하세요. (예: `layer-main`, `layer-records`, `layer-stats`)",
+            "2. 출력 JSON 형식: `{ \"appName\": \"20자 이내 이름\", \"tagline\": \"한 줄 설명\", \"summary\": \"구현 요약\", \"accentColor\": \"#10b981\", \"sharedStateKey\": \"영문고정키\", \"themeCss\": \"\", \"layers\": [{ \"id\": \"layer-...\", \"name\": \"탭 이름\", \"icon\": \"🚀\", \"order\": 1, \"html\": \"...\", \"css\": \"...\", \"js\": \"...\" }] }`",
+          ].join("\n"),
+    ].join("\n");
+
+    const buildLayeredUserPrompt = (qaFailureFeedback?: string): string => {
+      const existingLayerDigest = prevBlueprint
+        ? prevBlueprint.layers
+            .map(
+              (l) =>
+                `### 레이어 ID: \`${l.id}\` | 이름: ${l.name} (${l.versionTag})\n[HTML]\n${l.html}\n[CSS]\n${l.css}\n[JS]\n${l.js}`
+            )
+            .join("\n\n---\n\n")
+        : "";
+
+      return [
+        `[프로젝트 제목] ${task.title}`,
+        `[원본 지시]\n${task.directive}`,
+        task.finalReport
+          ? `\n[기획·보고서 내용]\n${task.finalReport.slice(0, 4200)}`
+          : "",
+        recentMessages.length > 0
+          ? `\n[최근 대표자 추가 대화]\n${recentMessages.map((m) => `[${m.senderRole}] ${m.content}`).join("\n")}`
+          : "",
+        prevBlueprint
+          ? `\n[현재 레이어드 앱 구조 (${prevBlueprint.layers.length}개 레이어 — 수정 대상 레이어만 touchedLayers에 담아 출력)]\n앱 이름: ${prevBlueprint.appName} / 상태 키: ${prevBlueprint.sharedStateKey}\n\n${existingLayerDigest.slice(0, PREV_HTML_MAX_CHARS)}`
+          : "",
+        `\n[이번 앱 생성/수정 지시]\n${params.prompt}`,
+        qaFailureFeedback
+          ? `\n=== [자동 QA 검수 실패 — 아래 오류를 반드시 모두 수정해 다시 출력하세요] ===\n${qaFailureFeedback}`
+          : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+    };
+
+    let lastQaReport: AppQaReport | null = null;
+    let lastUsedModel = requestedModel;
+    let lastJsonFailure = false;
+
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const qaFeedback =
+        lastQaReport && !lastQaReport.passed
+          ? formatQaErrorsForPrompt(lastQaReport)
+          : undefined;
+      const layerRes = await callCodingModel(
+        layeredSysPrompt,
+        buildLayeredUserPrompt(qaFeedback),
+        true
+      );
+      lastUsedModel = layerRes.usedModel;
+      const parsedJson = parseJsonSafe<LayeredBuildJson>(layerRes.outputText);
+
+      if (!parsedJson) {
+        lastJsonFailure = true;
+        if (!isPatchingExistingLayers && attempt === 1) {
+          // If initial layered JSON failed to parse, break to safe monolithic fallback below.
+          break;
+        }
+        continue;
+      }
+      lastJsonFailure = false;
+
+      let nextBlueprint: AppLayerBlueprint;
+      let mergeResult: LayerPatchMergeResult | null = null;
+
+      if (prevBlueprint) {
+        const touched =
+          Array.isArray(parsedJson.touchedLayers) &&
+          parsedJson.touchedLayers.length > 0
+            ? parsedJson.touchedLayers
+            : Array.isArray(parsedJson.layers)
+              ? parsedJson.layers
+              : [];
+        mergeResult = mergeLayerPatch({
+          previous: prevBlueprint,
+          touchedLayers: touched,
+          removeLayerIds: parsedJson.removeLayerIds,
+          allowRemoval: allowLayerRemoval,
+          versionTag: nextVersionLabelPreview,
+          updatedAppName: parsedJson.appName,
+          updatedTagline: parsedJson.tagline,
+          updatedAccentColor: parsedJson.accentColor,
+          updatedThemeCss: parsedJson.themeCss,
+        });
+        nextBlueprint = mergeResult.blueprint;
+      } else {
+        const normalizedLayers = normalizeFeatureLayers(
+          Array.isArray(parsedJson.layers) ? parsedJson.layers : [],
+          nextVersionLabelPreview
+        );
+        if (normalizedLayers.length === 0) {
+          lastJsonFailure = true;
+          break;
+        }
+        nextBlueprint = {
+          schemaVersion: 1,
+          appName:
+            parsedJson.appName?.trim().slice(0, 24) || task.title.slice(0, 20),
+          tagline:
+            parsedJson.tagline?.trim().slice(0, 80) ||
+            "하이드어웨이 랩 레이어드 파일럿 웹앱",
+          accentColor: sanitizeAccentColor(parsedJson.accentColor),
+          sharedStateKey:
+            parsedJson.sharedStateKey?.replace(/[^a-zA-Z0-9_-]/g, "") ||
+            `hl_${task.id.toLowerCase().replace(/[^a-z0-9]/g, "")}`,
+          themeCss:
+            typeof parsedJson.themeCss === "string"
+              ? parsedJson.themeCss.trim()
+              : "",
+          layers: normalizedLayers,
+        };
+      }
+
+      const composedHtml = composeLayeredAppHtml(nextBlueprint);
+      const qaReport = runAppQaGate({
+        htmlCode: composedHtml,
+        prompt: params.prompt,
+        previousHtml: prevCleanHtml,
+        blueprint: nextBlueprint,
+        mergeResult,
+        attemptsUsed: attempt,
+      });
+      lastQaReport = qaReport;
+
+      if (qaReport.passed) {
+        const safeHtml = prepareSandboxedAppHtml(composedHtml);
+        const featureList = mergeFeatureLists(
+          cumulativeHistory.cumulativeFeatures,
+          nextBlueprint.layers.map((l) => `${l.icon} ${l.name}`.trim())
+        );
+        const summary =
+          parsedJson.summary?.trim() ||
+          (mergeResult
+            ? `레이어 업데이트 완료 (수정 ${mergeResult.updatedLayerIds.length}개 · 추가 ${mergeResult.addedLayerIds.length}개 · 기존 ${mergeResult.untouchedLayerIds.length}개 잠금 보존)`
+            : `${nextBlueprint.layers.length}개 독립 기능 레이어로 파일럿 웹앱을 생성했습니다.`);
+
+        const savedApp = createGeneratedAppVersion({
+          taskId: task.id,
+          appName: nextBlueprint.appName,
+          summary,
+          featureManifest: featureList,
+          layers: nextBlueprint,
+          qaReport,
+          htmlCode: safeHtml,
+          promptUsed: params.prompt,
+          modelUsed: lastUsedModel,
+          versionLabel: params.versionLabel,
+          isPublished: params.autoPublish === true,
+        });
+
+        addAgentLog({
+          taskId: task.id,
+          agentRole: "개발 AI",
+          stepTitle: `파일럿 앱 ${savedApp.versionLabel} ${savedApp.isPublished ? "QA 통과 · 즉시 라이브 배포" : "QA 통과 · 생성 완료"} (${lastUsedModel})`,
+          content: [
+            `**앱 이름**: ${savedApp.appName}`,
+            `**버전**: ${savedApp.versionLabel} (레이어드 모듈 아키텍처)`,
+            `**요약**: ${savedApp.summary}`,
+            `**자동 QA 검증**: ${formatQaSummaryLine(qaReport)}`,
+            mergeResult
+              ? `**레이어 변경 내역**: 수정(${mergeResult.updatedLayerIds.join(", ") || "없음"}) · 신규(${mergeResult.addedLayerIds.join(", ") || "없음"}) · 원본 잠금 보존(${mergeResult.untouchedLayerIds.join(", ") || "없음"})`
+              : `**구성된 레이어 (${nextBlueprint.layers.length}개)**: ${nextBlueprint.layers.map((l) => `${l.name}(\`${l.id}\`)`).join(" · ")}`,
+            `**고정 공개 주소**: \`/apps/${task.id.toLowerCase()}\``,
+          ].join("\n"),
+        });
+
+        return savedApp;
+      }
+
+      await sleep(700);
+    }
+
+    // Hard QA Gate: if patching an existing layered app failed all 3 QA attempts, NEVER create a broken/fake revision!
+    if (isPatchingExistingLayers || (!lastJsonFailure && lastQaReport && !lastQaReport.passed)) {
+      const reasonText = lastQaReport
+        ? formatQaErrorsForPrompt(lastQaReport)
+        : "레이어 패치 JSON 형식을 검증하지 못했습니다.";
+      addAgentLog({
+        taskId: task.id,
+        agentRole: "품질 리뷰어 AI",
+        stepTitle: `자동 QA 검수 실패 · 리비전 생성 차단 (${lastUsedModel})`,
+        content: `실제 코드 실행/문법/반영 검증을 통과하지 못해 가짜 리비전을 생성하지 않고 기존 라이브 버전을 안전하게 유지했습니다.\n\n${reasonText}`,
+      });
+      throw new Error(
+        `자동 QA 검수를 통과하지 못해 리비전을 올리지 않았습니다 (기존 라이브 버전 유지됨): ${reasonText.slice(0, 260)}`
+      );
+    }
+  }
+
+  // === PATH B: LEGACY MONOLITHIC HTML BUILD / PATCH (also protected by V8 QA Verification Gate) ===
 
   const preservationSystemRules = latestApp
     ? [
@@ -2163,6 +2491,64 @@ export async function generateOrRefinePilotApp(params: {
     }
   }
 
+  // V8 Syntax + Runtime Smoke + Reflection Diff QA Gate (also protects legacy monolithic apps)
+  let monoQa = runAppQaGate({
+    htmlCode: rawHtml,
+    prompt: params.prompt,
+    previousHtml: prevCleanHtml,
+    attemptsUsed: recoveryTriggered ? 2 : 1,
+  });
+
+  if (!monoQa.passed) {
+    const qaFixRes = await callCodingModel(
+      [
+        systemInstruction,
+        "",
+        "=== [자동 QA 검수 실패 — 오류 수정 지시] ===",
+        "아래 문법·실행·반영 검증 오류를 모두 해결한 완전한 HTML5 전체 코드를 다시 출력하세요. 생략 주석 절대 금지.",
+      ].join("\n"),
+      [
+        `[QA 실패 내역]\n${formatQaErrorsForPrompt(monoQa)}`,
+        `\n[원래 요청]\n${params.prompt}`,
+        `\n[수정 대상 HTML]\n${stripSandboxedShim(rawHtml).slice(0, PREV_HTML_MAX_CHARS)}`,
+      ].join("\n")
+    );
+    const fixedParsed = extractGeneratedHtml(qaFixRes.outputText);
+    if (
+      fixedParsed.htmlCode &&
+      fixedParsed.htmlCode.toLowerCase().includes("<html") &&
+      fixedParsed.htmlCode.toLowerCase().includes("</html>")
+    ) {
+      const recheck = runAppQaGate({
+        htmlCode: fixedParsed.htmlCode,
+        prompt: params.prompt,
+        previousHtml: prevCleanHtml,
+        attemptsUsed: (recoveryTriggered ? 2 : 1) + 1,
+      });
+      if (recheck.passed) {
+        parsed = fixedParsed;
+        rawHtml = fixedParsed.htmlCode;
+        usedModel = qaFixRes.usedModel;
+        monoQa = recheck;
+      } else {
+        monoQa = recheck;
+      }
+    }
+  }
+
+  if (!monoQa.passed) {
+    const errDetail = formatQaErrorsForPrompt(monoQa);
+    addAgentLog({
+      taskId: task.id,
+      agentRole: "품질 리뷰어 AI",
+      stepTitle: `자동 QA 검수 실패 · 리비전 생성 차단 (${usedModel})`,
+      content: `실제 JS 문법·실행·반영 검증을 통과하지 못해 가짜 리비전을 생성하지 않고 기존 버전을 유지했습니다.\n\n${errDetail}`,
+    });
+    throw new Error(
+      `자동 QA 검수를 통과하지 못해 리비전을 올리지 않았습니다 (기존 버전 유지됨): ${errDetail.slice(0, 260)}`
+    );
+  }
+
   const safeHtml = prepareSandboxedAppHtml(rawHtml);
   const appName = parsed.appName || latestApp?.appName || task.title.slice(0, 20);
   const summary =
@@ -2183,6 +2569,7 @@ export async function generateOrRefinePilotApp(params: {
     appName,
     summary,
     featureManifest: nextFeatureManifest,
+    qaReport: monoQa,
     htmlCode: safeHtml,
     promptUsed: params.prompt,
     modelUsed: usedModel,
@@ -2198,11 +2585,12 @@ export async function generateOrRefinePilotApp(params: {
   addAgentLog({
     taskId: task.id,
     agentRole: "개발 AI",
-    stepTitle: `파일럿 앱 ${savedApp.versionLabel} ${savedApp.isPublished ? "생성 및 즉시 라이브 배포" : "생성 완료"} (${usedModel})`,
+    stepTitle: `파일럿 앱 ${savedApp.versionLabel} ${savedApp.isPublished ? "QA 통과 · 즉시 라이브 배포" : "QA 통과 · 생성 완료"} (${usedModel})`,
     content: [
       `**앱 이름**: ${savedApp.appName}`,
       `**버전**: ${savedApp.versionLabel}`,
       `**요약**: ${savedApp.summary}`,
+      `**자동 QA 검증**: ${formatQaSummaryLine(monoQa)}`,
       `**기존 기능 보존 검증**: ${preservationNote}`,
       savedApp.featureManifest.length > 0
         ? `**누적 구현 기능 (${savedApp.featureManifest.length}개)**: ${savedApp.featureManifest.join(" · ")}`
