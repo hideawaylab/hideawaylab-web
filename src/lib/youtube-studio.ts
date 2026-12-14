@@ -5,14 +5,36 @@ import { promisify } from "node:util";
 import { GoogleGenAI } from "@google/genai";
 import {
   addAgentLog,
+  createYoutubeRenderJob,
   createYoutubeVideoRecord,
+  DEFAULT_YOUTUBE_AUDIO_MIX,
+  DEFAULT_YOUTUBE_SUBTITLE_STYLE,
   getTaskWithLogs,
+  getYoutubeClip,
+  getYoutubeDraft,
+  listYoutubeClips,
+  updateYoutubeRenderJob,
+  upsertYoutubeDraft,
   type YoutubeAspectRatio,
+  type YoutubeAudioMixConfig,
+  type YoutubeClipKind,
+  type YoutubeClipRecord,
+  type YoutubeDraftRecord,
+  type YoutubeEditableScene,
+  type YoutubeRenderJobRecord,
   type YoutubeScenePlan,
   type YoutubeSeoPack,
+  type YoutubeSubtitleStyleConfig,
   type YoutubeVideoRecord,
 } from "./db";
-import { supportsGeminiThinkingLevel } from "./ai-providers";
+import {
+  callExternalProvider,
+  isPaidModelId,
+  isProviderConfigured,
+  resolveExternalModelSpec,
+  supportsGeminiThinkingLevel,
+  type ExternalProviderImage,
+} from "./ai-providers";
 
 const execFileAsync = promisify(execFile);
 
@@ -48,6 +70,160 @@ export function getYoutubeVideoFilePath(
 ): string {
   const safeFile = path.basename(fileName);
   return path.join(getYoutubeProjectDir(taskId), safeFile);
+}
+
+export function getYoutubeClipsDir(taskId: string): string {
+  return path.join(getYoutubeProjectDir(taskId), "clips");
+}
+
+export function getYoutubeClipFilePath(
+  taskId: string,
+  fileName: string
+): string {
+  const safeFile = path.basename(fileName);
+  return path.join(getYoutubeClipsDir(taskId), safeFile);
+}
+
+export function getYoutubeClipsDiskUsageBytes(taskId: string): number {
+  const dir = getYoutubeClipsDir(taskId);
+  if (!fs.existsSync(dir)) return 0;
+  let total = 0;
+  try {
+    for (const entry of fs.readdirSync(dir)) {
+      const full = path.join(dir, entry);
+      const stat = fs.statSync(full);
+      if (stat.isFile()) {
+        total += stat.size;
+      }
+    }
+  } catch {
+    return total;
+  }
+  return total;
+}
+
+export function deleteYoutubeClipFilesFromDisk(
+  taskId: string,
+  fileName: string,
+  thumbFileName?: string | null
+): void {
+  try {
+    const mainPath = getYoutubeClipFilePath(taskId, fileName);
+    if (fs.existsSync(mainPath)) fs.unlinkSync(mainPath);
+  } catch {
+    // Ignore file cleanup errors
+  }
+  if (thumbFileName) {
+    try {
+      const thumbPath = getYoutubeClipFilePath(taskId, thumbFileName);
+      if (fs.existsSync(thumbPath)) fs.unlinkSync(thumbPath);
+    } catch {
+      // Ignore thumb cleanup errors
+    }
+  }
+}
+
+export function clearYoutubeClipsDirFromDisk(taskId: string): void {
+  try {
+    const dir = getYoutubeClipsDir(taskId);
+    if (fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+export async function probeMediaFileMetadata(
+  filePath: string,
+  mediaKind: YoutubeClipKind
+): Promise<{
+  durationSec: number;
+  width: number;
+  height: number;
+  hasAudio: boolean;
+}> {
+  if (mediaKind === "image") {
+    return { durationSec: 4, width: 0, height: 0, hasAudio: false };
+  }
+  try {
+    const { stdout } = await execFileAsync(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration:stream=codec_type,width,height",
+        "-of",
+        "json",
+        filePath,
+      ],
+      { timeout: 12_000 }
+    );
+    const parsed = JSON.parse(stdout) as {
+      format?: { duration?: string };
+      streams?: Array<{
+        codec_type?: string;
+        width?: number;
+        height?: number;
+      }>;
+    };
+    const durationRaw = Number.parseFloat(parsed.format?.duration ?? "0");
+    const durationSec =
+      Number.isFinite(durationRaw) && durationRaw > 0
+        ? Math.round(durationRaw * 10) / 10
+        : mediaKind === "video"
+          ? 6
+          : 30;
+    const videoStream = parsed.streams?.find((s) => s.codec_type === "video");
+    const hasAudio = Boolean(
+      parsed.streams?.some((s) => s.codec_type === "audio")
+    );
+    return {
+      durationSec,
+      width: videoStream?.width ?? 0,
+      height: videoStream?.height ?? 0,
+      hasAudio,
+    };
+  } catch {
+    return {
+      durationSec: mediaKind === "video" ? 6 : 30,
+      width: 0,
+      height: 0,
+      hasAudio: mediaKind === "audio",
+    };
+  }
+}
+
+export async function extractClipThumbnail(params: {
+  filePath: string;
+  mediaKind: YoutubeClipKind;
+  durationSec: number;
+  outputThumbPath: string;
+}): Promise<boolean> {
+  if (params.mediaKind === "audio") return false;
+  try {
+    const args: string[] = ["-y"];
+    if (params.mediaKind === "video") {
+      const seekSec = Math.min(Math.max(params.durationSec * 0.25, 0.3), 3);
+      args.push("-ss", seekSec.toFixed(2));
+    }
+    args.push(
+      "-i",
+      params.filePath,
+      "-frames:v",
+      "1",
+      "-vf",
+      "scale=360:-2",
+      "-q:v",
+      "4",
+      params.outputThumbPath
+    );
+    await execFileAsync("ffmpeg", args, { timeout: 15_000 });
+    return fs.existsSync(params.outputThumbPath);
+  } catch {
+    return false;
+  }
 }
 
 async function checkBinaryExists(
@@ -162,17 +338,91 @@ export function generateSrtContent(scenes: YoutubeScenePlan[]): string {
     .join("\n");
 }
 
+/**
+ * Converts a CSS `#RRGGBB` hex string to ASS `&HAA BB GG RR` color format.
+ */
+export function hexToAssColor(hex: string, alphaHex = "00"): string {
+  const clean = (hex || "#FFFFFF").replace(/[^0-9a-fA-F]/g, "");
+  const full =
+    clean.length === 3
+      ? `${clean[0]}${clean[0]}${clean[1]}${clean[1]}${clean[2]}${clean[2]}`
+      : clean.length === 6
+        ? clean
+        : "FFFFFF";
+  const rr = full.slice(0, 2).toUpperCase();
+  const gg = full.slice(2, 4).toUpperCase();
+  const bb = full.slice(4, 6).toUpperCase();
+  return `&H${alphaHex.toUpperCase()}${bb}${gg}${rr}`;
+}
+
 export function generateAssSubtitleContent(
   scenes: YoutubeScenePlan[],
   aspectRatio: YoutubeAspectRatio,
-  fontName: string
+  fontName: string,
+  styleOverride?: Partial<YoutubeSubtitleStyleConfig>
 ): string {
+  const style: YoutubeSubtitleStyleConfig = {
+    ...DEFAULT_YOUTUBE_SUBTITLE_STYLE,
+    ...(styleOverride ?? {}),
+  };
   const isShorts = aspectRatio === "9:16";
   const resX = isShorts ? 1080 : 1920;
   const resY = isShorts ? 1920 : 1080;
-  const fontSize = isShorts ? 66 : 56;
-  const marginV = isShorts ? 290 : 90;
-  const maxChars = isShorts ? 16 : 28;
+
+  const baseFont = isShorts ? 66 : 56;
+  const sizeMul =
+    style.fontSize === "sm" ? 0.82 : style.fontSize === "lg" ? 1.2 : 1.0;
+  const fontSize = Math.round(
+    baseFont * sizeMul * (style.preset === "cinema" ? 0.9 : 1)
+  );
+
+  const alignment =
+    style.position === "top" ? 8 : style.position === "middle" ? 5 : 2;
+  const marginV =
+    style.position === "top"
+      ? isShorts
+        ? 230
+        : 70
+      : style.position === "middle"
+        ? 40
+        : isShorts
+          ? 290
+          : 90;
+  const maxChars = isShorts
+    ? style.fontSize === "lg"
+      ? 13
+      : 16
+    : style.fontSize === "lg"
+      ? 22
+      : 28;
+
+  const useBox = style.bgBox || style.preset === "box";
+  const borderStyle = useBox ? 3 : 1;
+  const outlineWidth = useBox
+    ? 10
+    : style.preset === "shorts-bold"
+      ? 6
+      : style.preset === "cinema"
+        ? 2
+        : 4;
+  const shadowDepth = useBox
+    ? 0
+    : style.preset === "shorts-bold"
+      ? 3
+      : style.preset === "cinema"
+        ? 1
+        : 2;
+
+  const primaryHex =
+    style.preset === "shorts-bold" && style.textColor === "#FFFFFF"
+      ? "#FFE066"
+      : style.textColor || "#FFFFFF";
+  const primaryAss = hexToAssColor(primaryHex, "00");
+  const outlineAss = useBox
+    ? "&H88000000"
+    : hexToAssColor(style.outlineColor || "#101010", "00");
+  const backAss = useBox ? "&H88000000" : "&H96000000";
+  const boldFlag = style.preset === "cinema" ? 0 : -1;
 
   const header = [
     "[Script Info]",
@@ -184,19 +434,21 @@ export function generateAssSubtitleContent(
     "",
     "[V4+ Styles]",
     "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-    `Style: Default,${fontName},${fontSize},&H00FFFFFF,&H0000FFFF,&H00101010,&H96000000,-1,0,0,0,100,100,0,0,1,4,2,2,60,60,${marginV},1`,
+    `Style: Default,${fontName},${fontSize},${primaryAss},&H0000FFFF,${outlineAss},${backAss},${boldFlag},0,0,0,100,100,0,0,${borderStyle},${outlineWidth},${shadowDepth},${alignment},60,60,${marginV},1`,
     "",
     "[Events]",
     "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
   ];
 
-  const events = scenes.map((scene) => {
-    const wrapped = wrapSubtitleLines(scene.subtitle || scene.narration, maxChars)
-      .replace(/\\/g, "")
-      .replace(/[{}]/g, "")
-      .replace(/\n/g, "\\N");
-    return `Dialogue: 0,${formatAssTime(scene.startSec)},${formatAssTime(scene.endSec)},Default,,0,0,0,,${wrapped}`;
-  });
+  const events = scenes
+    .filter((scene) => (scene.subtitle || "").trim().length > 0)
+    .map((scene) => {
+      const wrapped = wrapSubtitleLines(scene.subtitle, maxChars)
+        .replace(/\\/g, "")
+        .replace(/[{}]/g, "")
+        .replace(/\n/g, "\\N");
+      return `Dialogue: 0,${formatAssTime(scene.startSec)},${formatAssTime(scene.endSec)},Default,,0,0,0,,${wrapped}`;
+    });
 
   return [...header, ...events, ""].join("\n");
 }
@@ -815,6 +1067,885 @@ export async function produceYoutubeVideo(params: {
       fs.rmSync(workDir, { recursive: true, force: true });
     } catch {
       // Ignore cleanup errors
+    }
+  }
+}
+
+// ============================================================================
+// YouTube Studio Pro v2: Clip Bin + Editable Storyboard + BGM + Subtitle Style
+// + Async Background Rendering with Real-Time Progress
+// ============================================================================
+
+async function callYoutubeAiJson(params: {
+  systemInstruction: string;
+  promptText: string;
+  images: ExternalProviderImage[];
+  schema: Record<string, unknown>;
+  modelOverride?: string;
+  isGuest: boolean;
+}): Promise<{ outputText: string; modelUsed: string }> {
+  const canUsePaid = !params.isGuest;
+  const requested =
+    params.isGuest
+      ? "gemini-3.5-flash-lite"
+      : params.modelOverride || "gemini-4-hydrogen";
+
+  const extSpec =
+    canUsePaid && isPaidModelId(requested)
+      ? resolveExternalModelSpec(requested)
+      : null;
+
+  if (extSpec && isProviderConfigured(extSpec.provider)) {
+    const schemaGuide = `\n\n[필수 출력 형식 — 순수 JSON 객체만 출력]\n${JSON.stringify(params.schema)}`;
+    try {
+      const ext = await callExternalProvider({
+        provider: extSpec.provider,
+        model: extSpec.model,
+        systemInstruction: `${params.systemInstruction}${schemaGuide}`,
+        prompt: params.promptText,
+        images: params.images.length > 0 ? params.images : undefined,
+        jsonMode: true,
+        maxOutputTokens: 3600,
+        timeoutMs: 90_000,
+      });
+      if (ext.outputText.trim().length > 0) {
+        return { outputText: ext.outputText, modelUsed: ext.modelUsed };
+      }
+    } catch {
+      // Fall through cleanly to Gemini if configured
+    }
+  }
+
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error("AI API 키가 서버(.env.local)에 설정되지 않았습니다.");
+  }
+
+  const ai = new GoogleGenAI({ apiKey });
+  const candidates = params.isGuest
+    ? ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+    : [
+        requested.startsWith("gemini-") ? requested : "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+      ];
+
+  const inputBlocks: Array<
+    | { type: "text"; text: string }
+    | { type: "image"; data: string; mime_type: string }
+  > = [{ type: "text", text: params.promptText }];
+
+  for (const img of params.images) {
+    inputBlocks.push({
+      type: "image",
+      data: img.base64Data,
+      mime_type: img.mimeType,
+    });
+  }
+
+  let lastErr: unknown;
+  for (const model of candidates) {
+    try {
+      const interaction = await ai.interactions.create({
+        model,
+        store: false,
+        system_instruction: params.systemInstruction,
+        input: inputBlocks,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: params.schema,
+        },
+        generation_config: {
+          max_output_tokens: 3600,
+          ...(supportsGeminiThinkingLevel(model)
+            ? { thinking_level: "high" }
+            : {}),
+        },
+      });
+      return {
+        outputText: interaction.output_text?.trim() ?? "",
+        modelUsed: supportsGeminiThinkingLevel(model)
+          ? `${model} (high)`
+          : model,
+      };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  throw lastErr ?? new Error("유튜브 AI 스토리보드 초안 생성에 실패했습니다.");
+}
+
+/**
+ * Generates an editable AI storyboard + SEO draft from the project's Clip Bin.
+ * Does NOT run heavy ffmpeg rendering yet so the CEO can inspect & customize
+ * titles, subtitles, narration, clip trims, BGM, and subtitle styling first!
+ */
+export async function generateYoutubeDraftWithAi(params: {
+  taskId: string;
+  aspectRatio: YoutubeAspectRatio;
+  voice: YoutubeVoiceChoice;
+  prompt: string;
+  modelOverride?: string;
+  isGuest: boolean;
+}): Promise<YoutubeDraftRecord> {
+  const task = getTaskWithLogs(params.taskId);
+  if (!task) {
+    throw new Error("해당 프로젝트를 찾을 수 없습니다.");
+  }
+
+  const clips = listYoutubeClips(params.taskId, "visual");
+  if (clips.length === 0) {
+    throw new Error(
+      "먼저 클립 보관함에 여행 영상이나 사진을 1개 이상 업로드해 주세요."
+    );
+  }
+
+  const existingDraft = getYoutubeDraft(params.taskId);
+  const bgmClips = listYoutubeClips(params.taskId, "audio");
+
+  // Load up to 6 clip thumbnails (works for BOTH photos AND extracted video frames!)
+  const images: ExternalProviderImage[] = [];
+  for (const clip of clips) {
+    if (images.length >= 6) break;
+    const candidateFile =
+      clip.thumbFileName ?? (clip.mediaKind === "image" ? clip.fileName : null);
+    if (!candidateFile) continue;
+    const absPath = getYoutubeClipFilePath(params.taskId, candidateFile);
+    try {
+      if (fs.existsSync(absPath)) {
+        const buf = fs.readFileSync(absPath);
+        if (buf.length > 0 && buf.length <= 2_500_000) {
+          images.push({
+            mimeType: clip.thumbFileName ? "image/jpeg" : clip.mimeType,
+            base64Data: buf.toString("base64"),
+          });
+        }
+      }
+    } catch {
+      // Non-blocking thumbnail read
+    }
+  }
+
+  const clipDigest = clips
+    .map((c, idx) => {
+      const trimNote =
+        c.trimEndSec > c.trimStartSec
+          ? ` [대표자 지정 구간: ${c.trimStartSec}초~${c.trimEndSec}초]`
+          : "";
+      return `- index ${idx} (clipId: ${c.id}): "${c.originalName}" | 유형: ${c.mediaKind === "video" ? "동영상" : "사진"} | 원본 길이: ${c.durationSec}초${trimNote}`;
+    })
+    .join("\n");
+
+  const promptText = [
+    `[유튜브 영상 포맷] ${params.aspectRatio === "9:16" ? "9:16 유튜브 쇼츠 (세로형)" : "16:9 유튜브 브이로그/롱폼 (가로형)"}`,
+    `[프로젝트 제목] ${task.title}`,
+    `[원본 지시]\n${task.directive}`,
+    task.finalReport
+      ? `\n[기존 기획서 요약]\n${task.finalReport.slice(0, 2200)}`
+      : "",
+    `\n[클립 보관함 (총 ${clips.length}개 — 모든 클립을 순서대로 scenes에 1:1 매핑하세요)]\n${clipDigest}`,
+    `\n[대표자 연출 지시]\n${params.prompt || "여행·현장 분위기를 살려 3초 후킹 제목, 자연스러운 한글 자막, 담백한 나레이션, 유튜브 SEO 패키지를 초안으로 구성해 줘"}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const systemInstruction = [
+    "당신은 구독자 100만 유튜브 채널의 수석 PD이자 여행 브이로그·쇼츠 편집 감독 AI입니다.",
+    "업로드된 영상/사진 클립 목록과 첨부된 썸네일 이미지를 직접 보고, 대표님이 바로 수정·확정할 수 있는 고품질 편집 초안을 JSON으로 작성하세요.",
+    "규칙:",
+    "1. 모든 클립(0번부터 마지막까지)을 빠짐없이 순서대로 `scenes` 배열에 포함하세요.",
+    "2. 첫 번째 씬(mediaIndex: 0)은 시청자의 시선을 3초 안에 사로잡는 흥미로운 오프닝 자막·나레이션으로 작성하세요.",
+    "3. `subtitle`은 화면에 읽기 좋게 16~26자 내외의 핵심 자막 카피로 작성하세요.",
+    "4. `narration`은 자연스러운 한국어 구어체 1~2문장으로 작성하세요.",
+    "5. 동영상 클립은 원본 길이(또는 대표자 지정 구간)를 참고해 자연스러운 `durationSec`(최소 2.5초 ~ 최대 20초, 사진은 3~5초)을 제안하세요.",
+  ].join("\n");
+
+  const schema = {
+    type: "object",
+    properties: {
+      videoTitle: { type: "string" },
+      description: { type: "string" },
+      tags: { type: "array", items: { type: "string" } },
+      thumbnailCopy: { type: "string" },
+      scenes: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            mediaIndex: { type: "number" },
+            durationSec: { type: "number" },
+            narration: { type: "string" },
+            subtitle: { type: "string" },
+            motion: {
+              type: "string",
+              enum: ["zoom-in", "zoom-out", "pan-left", "pan-right", "static"],
+            },
+          },
+          required: ["mediaIndex", "durationSec", "narration", "subtitle"],
+        },
+      },
+    },
+    required: ["videoTitle", "description", "tags", "thumbnailCopy", "scenes"],
+  };
+
+  const { outputText, modelUsed } = await callYoutubeAiJson({
+    systemInstruction,
+    promptText,
+    images,
+    schema,
+    modelOverride: params.modelOverride,
+    isGuest: params.isGuest,
+  });
+
+  const parsed = parseJsonLoose<AiYoutubePlanJson>(outputText);
+  const rawScenes = Array.isArray(parsed?.scenes) ? parsed.scenes : [];
+
+  const editableScenes: YoutubeEditableScene[] = clips.map((clip, idx) => {
+    const match =
+      rawScenes.find((s) => Math.floor(Number(s.mediaIndex)) === idx) ??
+      rawScenes[idx];
+    const hasCustomTrim = clip.trimEndSec > clip.trimStartSec;
+    const defaultClipDur =
+      clip.mediaKind === "video"
+        ? hasCustomTrim
+          ? Math.round((clip.trimEndSec - clip.trimStartSec) * 10) / 10
+          : Math.min(15, Math.max(3, clip.durationSec || 6))
+        : 4;
+    const suggestedDur =
+      typeof match?.durationSec === "number" &&
+      Number.isFinite(match.durationSec)
+        ? Math.max(2, Math.min(30, Math.round(match.durationSec * 10) / 10))
+        : defaultClipDur;
+
+    const finalDur = hasCustomTrim ? defaultClipDur : suggestedDur;
+    const motion =
+      match?.motion === "zoom-out" ||
+      match?.motion === "pan-left" ||
+      match?.motion === "pan-right" ||
+      match?.motion === "static"
+        ? match.motion
+        : clip.mediaKind === "image"
+          ? "zoom-in"
+          : "static";
+
+    return {
+      id: `scene_${clip.id}_${idx}`,
+      clipId: clip.id,
+      enabled: true,
+      durationSec: finalDur,
+      trimStartSec: clip.trimStartSec,
+      trimEndSec: clip.trimEndSec,
+      subtitle:
+        typeof match?.subtitle === "string" && match.subtitle.trim()
+          ? match.subtitle.trim()
+          : `${task.title} #${idx + 1}`,
+      narration:
+        typeof match?.narration === "string" && match.narration.trim()
+          ? match.narration.trim()
+          : `${task.title}의 ${idx + 1}번째 장면입니다.`,
+      motion,
+    };
+  });
+
+  const seo: YoutubeSeoPack = {
+    videoTitle: parsed?.videoTitle?.trim() || task.title,
+    description:
+      parsed?.description?.trim() ||
+      `${task.title}\n\n#유튜브 #브이로그 #하이드어웨이랩`,
+    tags: Array.isArray(parsed?.tags)
+      ? parsed.tags
+          .filter(
+            (t): t is string => typeof t === "string" && t.trim().length > 0
+          )
+          .map((t) => t.trim().replace(/^#/, ""))
+          .slice(0, 15)
+      : ["유튜브", "브이로그", "여행"],
+    thumbnailCopy: parsed?.thumbnailCopy?.trim() || task.title.slice(0, 24),
+  };
+
+  const audioMix: YoutubeAudioMixConfig = existingDraft?.audioMix
+    ? {
+        ...existingDraft.audioMix,
+        bgmClipId:
+          existingDraft.audioMix.bgmClipId ?? bgmClips[0]?.id ?? null,
+      }
+    : {
+        ...DEFAULT_YOUTUBE_AUDIO_MIX,
+        bgmClipId: bgmClips[0]?.id ?? null,
+      };
+
+  const subtitleStyle: YoutubeSubtitleStyleConfig =
+    existingDraft?.subtitleStyle ?? { ...DEFAULT_YOUTUBE_SUBTITLE_STYLE };
+
+  return upsertYoutubeDraft({
+    taskId: params.taskId,
+    aspectRatio: params.aspectRatio,
+    voice: params.voice,
+    audioMix,
+    subtitleStyle,
+    seo,
+    scenes: editableScenes,
+    modelUsed,
+  });
+}
+
+/**
+ * Polishes a single scene's subtitle and narration according to CEO's instruction.
+ */
+export async function rewriteYoutubeSceneWithAi(params: {
+  taskId: string;
+  currentSubtitle: string;
+  currentNarration: string;
+  clipName: string;
+  instruction: string;
+  modelOverride?: string;
+  isGuest: boolean;
+}): Promise<{ subtitle: string; narration: string; modelUsed: string }> {
+  const schema = {
+    type: "object",
+    properties: {
+      subtitle: { type: "string" },
+      narration: { type: "string" },
+    },
+    required: ["subtitle", "narration"],
+  };
+
+  const { outputText, modelUsed } = await callYoutubeAiJson({
+    systemInstruction:
+      "당신은 유튜브 영상 자막·나레이션 전문 카피라이터입니다. 대표자의 수정 요청을 반영해 자막(16~26자 이내)과 자연스러운 구어체 나레이션(1~2문장)을 JSON으로 다시 써주세요.",
+    promptText: [
+      `클립 파일명: ${params.clipName}`,
+      `기존 화면 자막: ${params.currentSubtitle}`,
+      `기존 나레이션: ${params.currentNarration}`,
+      `대표자 수정 지시: ${params.instruction || "좀 더 자연스럽고 시청자 몰입감이 높게 다듬어 줘"}`,
+    ].join("\n"),
+    images: [],
+    schema,
+    modelOverride: params.modelOverride,
+    isGuest: params.isGuest,
+  });
+
+  const parsed = parseJsonLoose<{ subtitle?: string; narration?: string }>(
+    outputText
+  );
+  return {
+    subtitle: parsed?.subtitle?.trim() || params.currentSubtitle,
+    narration: parsed?.narration?.trim() || params.currentNarration,
+    modelUsed,
+  };
+}
+
+/**
+ * Starts an asynchronous background MP4 render job from the CEO's edited draft.
+ * Returns immediately with a job ID so long multi-clip travel videos never hit HTTP timeouts.
+ */
+export function startYoutubeRenderJob(params: {
+  taskId: string;
+  draft: YoutubeDraftRecord;
+}): YoutubeRenderJobRecord {
+  const job = createYoutubeRenderJob(
+    params.taskId,
+    "렌더링 작업 대기열 등록 완료..."
+  );
+
+  // Fire-and-forget async execution inside Node process (tracks progress in SQLite)
+  void executeYoutubeRenderJob(job.id, params.taskId, params.draft).catch(
+    (err: unknown) => {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "영상 렌더링 중 알 수 없는 오류가 발생했습니다.";
+      updateYoutubeRenderJob(job.id, {
+        status: "error",
+        stage: "렌더링 실패",
+        errorMessage: msg.slice(0, 400),
+      });
+    }
+  );
+
+  return job;
+}
+
+async function executeYoutubeRenderJob(
+  jobId: string,
+  taskId: string,
+  draft: YoutubeDraftRecord
+): Promise<void> {
+  const task = getTaskWithLogs(taskId);
+  if (!task) {
+    throw new Error("프로젝트를 찾을 수 없습니다.");
+  }
+
+  updateYoutubeRenderJob(jobId, {
+    status: "running",
+    progress: 3,
+    stage: "서버 렌더링 환경(ffmpeg · edge-tts) 확인 중...",
+  });
+
+  const renderEnv = await checkYoutubeRenderEnv();
+  if (!renderEnv.ffmpegAvailable) {
+    throw new Error(
+      `오라클 서버에 ffmpeg가 설치되어 있지 않습니다. 서버에서 먼저 설치해 주세요: ${renderEnv.installHint}`
+    );
+  }
+
+  const activeScenes = draft.scenes.filter((s) => s.enabled);
+  if (activeScenes.length === 0) {
+    throw new Error("렌더링에 포함된 장면이 없습니다. 최소 1개 이상의 장면을 켜 주세요.");
+  }
+
+  const clipMap = new Map<number, YoutubeClipRecord>();
+  for (const c of listYoutubeClips(taskId)) {
+    clipMap.set(c.id, c);
+  }
+
+  const resolvedItems: Array<{
+    editable: YoutubeEditableScene;
+    clip: YoutubeClipRecord;
+    filePath: string;
+  }> = [];
+
+  for (const sc of activeScenes) {
+    const clip = clipMap.get(sc.clipId);
+    if (!clip) continue;
+    const filePath = getYoutubeClipFilePath(taskId, clip.fileName);
+    if (!fs.existsSync(filePath)) continue;
+    resolvedItems.push({ editable: sc, clip, filePath });
+  }
+
+  if (resolvedItems.length === 0) {
+    throw new Error(
+      "스토리보드에 연결된 클립 파일이 서버 보관함에 없습니다. 클립을 다시 업로드해 주세요."
+    );
+  }
+
+  const projectDir = getYoutubeProjectDir(taskId);
+  fs.mkdirSync(projectDir, { recursive: true });
+  const workDir = path.join(projectDir, `render_${jobId}`);
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const isShorts = draft.aspectRatio === "9:16";
+  const width = isShorts ? 1080 : 1920;
+  const height = isShorts ? 1920 : 1080;
+  const audioMix = { ...DEFAULT_YOUTUBE_AUDIO_MIX, ...draft.audioMix };
+  const subtitleStyle = {
+    ...DEFAULT_YOUTUBE_SUBTITLE_STYLE,
+    ...draft.subtitleStyle,
+  };
+
+  let anyAudioGenerated = false;
+  const segmentFiles: string[] = [];
+
+  try {
+    // 1. Optional TTS Synthesis (5% -> 28%)
+    const ttsVoice =
+      draft.voice === "male"
+        ? "ko-KR-InJoonNeural"
+        : draft.voice === "female"
+          ? "ko-KR-SunHiNeural"
+          : null;
+
+    const plannedScenes: YoutubeScenePlan[] = [];
+    const sceneTtsPaths: Array<string | null> = [];
+    let runningTime = 0;
+
+    for (let i = 0; i < resolvedItems.length; i += 1) {
+      const { editable, clip } = resolvedItems[i];
+      const pct = 5 + Math.round(((i + 1) / resolvedItems.length) * 23);
+      updateYoutubeRenderJob(jobId, {
+        progress: pct,
+        stage: ttsVoice
+          ? `AI 한국어 나레이션 음성 합성 중 (${i + 1}/${resolvedItems.length})...`
+          : `장면 타임라인 계산 중 (${i + 1}/${resolvedItems.length})...`,
+      });
+
+      let dur = Math.max(1.5, Math.min(60, Number(editable.durationSec) || 4));
+      if (
+        clip.mediaKind === "video" &&
+        editable.trimEndSec > editable.trimStartSec
+      ) {
+        dur = Math.max(
+          1.5,
+          Math.min(60, Math.round((editable.trimEndSec - editable.trimStartSec) * 10) / 10)
+        );
+      }
+
+      let ttsPath: string | null = null;
+      if (
+        renderEnv.edgeTtsAvailable &&
+        ttsVoice &&
+        audioMix.narrationVolume > 0 &&
+        editable.narration.trim().length > 0
+      ) {
+        const outMp3 = path.join(workDir, `tts_${i}.mp3`);
+        try {
+          await execFileAsync(
+            "edge-tts",
+            [
+              "--voice",
+              ttsVoice,
+              "--text",
+              editable.narration.trim(),
+              "--write-media",
+              outMp3,
+            ],
+            { timeout: 25_000 }
+          );
+          const audioDur = await probeAudioDurationSec(outMp3);
+          if (audioDur && audioDur > 0.25) {
+            ttsPath = outMp3;
+            anyAudioGenerated = true;
+            dur = Math.max(dur, Math.round((audioDur + 0.4) * 10) / 10);
+          }
+        } catch {
+          ttsPath = null;
+        }
+      }
+
+      const startSec = Math.round(runningTime * 100) / 100;
+      const endSec = Math.round((runningTime + dur) * 100) / 100;
+      runningTime = endSec;
+
+      plannedScenes.push({
+        sceneIndex: i + 1,
+        mediaIndex: i,
+        mediaName: clip.originalName,
+        mediaKind: clip.mediaKind === "video" ? "video" : "image",
+        durationSec: dur,
+        startSec,
+        endSec,
+        narration: editable.narration,
+        subtitle: editable.subtitle,
+        motion: editable.motion,
+      });
+      sceneTtsPaths.push(ttsPath);
+    }
+
+    // 2. Render each scene segment with trim + backdrop scaling + original/TTS audio mix (28% -> 72%)
+    const baseVideoFilter = `[0:v]split=2[bg][fg];[bg]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},boxblur=20:5[bg2];[fg]scale=${width}:${height}:force_original_aspect_ratio=decrease[fg2];[bg2][fg2]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p[vout]`;
+
+    for (let i = 0; i < resolvedItems.length; i += 1) {
+      const { editable, clip, filePath } = resolvedItems[i];
+      const scene = plannedScenes[i];
+      const ttsPath = sceneTtsPaths[i];
+      const segFile = `seg_${String(i).padStart(2, "0")}.mp4`;
+      const segAbsPath = path.join(workDir, segFile);
+      const durStr = scene.durationSec.toFixed(2);
+
+      const pct = 28 + Math.round(((i + 1) / resolvedItems.length) * 44);
+      updateYoutubeRenderJob(jobId, {
+        progress: pct,
+        stage: `장면 클립 인코딩 중 (${i + 1}/${resolvedItems.length}: ${clip.originalName})...`,
+      });
+
+      const args: string[] = ["-y"];
+
+      if (clip.mediaKind === "image") {
+        args.push("-loop", "1", "-t", durStr, "-i", filePath);
+      } else {
+        const trimStart = Math.max(0, Number(editable.trimStartSec) || 0);
+        if (trimStart > 0) {
+          args.push("-ss", trimStart.toFixed(2));
+        }
+        // Only loop if the source clip is shorter than requested scene duration
+        const availableDur = Math.max(0, (clip.durationSec || 0) - trimStart);
+        if (availableDur > 0 && availableDur < scene.durationSec - 0.2) {
+          args.push("-stream_loop", "-1");
+        }
+        args.push("-t", durStr, "-i", filePath);
+      }
+
+      const clipHasAudio =
+        clip.mediaKind === "video" &&
+        (clip.hasAudio ||
+          (renderEnv.ffprobeAvailable && (await probeHasAudioStream(filePath))));
+      const useOriginalAudio =
+        clipHasAudio &&
+        audioMix.originalAudioMode !== "mute" &&
+        audioMix.originalVolume > 0;
+      const useTtsAudio = Boolean(ttsPath) && audioMix.narrationVolume > 0;
+
+      const origGain =
+        audioMix.originalAudioMode === "duck" && useTtsAudio
+          ? Math.max(0.05, Math.min(0.6, (audioMix.originalVolume / 100) * 0.45))
+          : Math.max(0.05, Math.min(1.5, audioMix.originalVolume / 100));
+      const narGain = Math.max(
+        0.1,
+        Math.min(1.5, audioMix.narrationVolume / 100)
+      );
+
+      let fullFilterComplex = baseVideoFilter;
+      let audioMapTarget = "[aout]";
+
+      if (useOriginalAudio && useTtsAudio && ttsPath) {
+        args.push("-i", ttsPath);
+        fullFilterComplex += `;[0:a]aresample=44100,aformat=channel_layouts=stereo,apad=whole_dur=${durStr},volume=${origGain.toFixed(3)}[aorig];[1:a]aresample=44100,aformat=channel_layouts=stereo,apad=whole_dur=${durStr},volume=${narGain.toFixed(3)}[anar];[aorig][anar]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]`;
+        anyAudioGenerated = true;
+      } else if (useTtsAudio && ttsPath) {
+        args.push("-i", ttsPath);
+        fullFilterComplex += `;[1:a]aresample=44100,aformat=channel_layouts=stereo,apad=whole_dur=${durStr},volume=${narGain.toFixed(3)}[aout]`;
+        anyAudioGenerated = true;
+      } else if (useOriginalAudio) {
+        fullFilterComplex += `;[0:a]aresample=44100,aformat=channel_layouts=stereo,apad=whole_dur=${durStr},volume=${origGain.toFixed(3)}[aout]`;
+        anyAudioGenerated = true;
+      } else {
+        args.push(
+          "-f",
+          "lavfi",
+          "-t",
+          durStr,
+          "-i",
+          "anullsrc=channel_layout=stereo:sample_rate=44100"
+        );
+        audioMapTarget = "1:a";
+      }
+
+      args.push(
+        "-filter_complex",
+        fullFilterComplex,
+        "-map",
+        "[vout]",
+        "-map",
+        audioMapTarget,
+        "-t",
+        durStr,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        "-b:a",
+        "128k",
+        segAbsPath
+      );
+
+      await execFileAsync("ffmpeg", args, { cwd: workDir, timeout: 180_000 });
+      segmentFiles.push(segFile);
+    }
+
+    // 3. Concat segments (72% -> 82%)
+    updateYoutubeRenderJob(jobId, {
+      progress: 76,
+      stage: "모든 장면 클립 이어붙이기 중...",
+    });
+
+    const concatListPath = path.join(workDir, "concat.txt");
+    fs.writeFileSync(
+      concatListPath,
+      segmentFiles.map((f) => `file '${f}'`).join("\n"),
+      "utf8"
+    );
+
+    const rawMergedPath = path.join(workDir, "merged.mp4");
+    await execFileAsync(
+      "ffmpeg",
+      [
+        "-y",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        "concat.txt",
+        "-c",
+        "copy",
+        rawMergedPath,
+      ],
+      { cwd: workDir, timeout: 120_000 }
+    );
+
+    // 4. Optional BGM Mix (82% -> 90%)
+    const totalDuration = Math.round(runningTime * 10) / 10;
+    const totalDurStr = Math.max(1, runningTime).toFixed(2);
+    let currentVideoPath = rawMergedPath;
+
+    const bgmClip =
+      audioMix.bgmClipId && audioMix.bgmVolume > 0
+        ? getYoutubeClip(audioMix.bgmClipId, taskId)
+        : null;
+    const bgmAbsPath = bgmClip
+      ? getYoutubeClipFilePath(taskId, bgmClip.fileName)
+      : null;
+
+    if (bgmAbsPath && fs.existsSync(bgmAbsPath)) {
+      updateYoutubeRenderJob(jobId, {
+        progress: 85,
+        stage: `배경음악(BGM: ${bgmClip?.originalName}) 볼륨 밸런스 믹싱 중...`,
+      });
+      const bgmMergedPath = path.join(workDir, "merged_bgm.mp4");
+      const bgmGain = Math.max(
+        0.02,
+        Math.min(0.8, (audioMix.bgmVolume / 100) * 0.5)
+      );
+      const fadeStart = Math.max(0, runningTime - 1.5).toFixed(2);
+      const bgmFilter = `[0:a]aresample=44100,aformat=channel_layouts=stereo[amain];[1:a]atrim=0:${totalDurStr},asetpts=PTS-STARTPTS,aresample=44100,aformat=channel_layouts=stereo,volume=${bgmGain.toFixed(3)},afade=t=out:st=${fadeStart}:d=1.5[abgm];[amain][abgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[afinal]`;
+
+      await execFileAsync(
+        "ffmpeg",
+        [
+          "-y",
+          "-i",
+          currentVideoPath,
+          "-stream_loop",
+          "-1",
+          "-i",
+          bgmAbsPath,
+          "-filter_complex",
+          bgmFilter,
+          "-map",
+          "0:v",
+          "-map",
+          "[afinal]",
+          "-t",
+          totalDurStr,
+          "-c:v",
+          "copy",
+          "-c:a",
+          "aac",
+          "-ar",
+          "44100",
+          "-ac",
+          "2",
+          "-b:a",
+          "160k",
+          bgmMergedPath,
+        ],
+        { cwd: workDir, timeout: 180_000 }
+      );
+      currentVideoPath = bgmMergedPath;
+      anyAudioGenerated = true;
+    }
+
+    // 5. Styled Subtitle Burn-in + Final Faststart MP4 (90% -> 98%)
+    const srtContent = generateSrtContent(plannedScenes);
+    const finalFileName = `yt_${taskId.toLowerCase()}_${Date.now()}.mp4`;
+    const finalMp4Path = path.join(projectDir, finalFileName);
+
+    if (subtitleStyle.enabled) {
+      updateYoutubeRenderJob(jobId, {
+        progress: 92,
+        stage: "맞춤 한글 자막 스타일 합성 및 최종 MP4 인코딩 중...",
+      });
+      const assContent = generateAssSubtitleContent(
+        plannedScenes,
+        draft.aspectRatio,
+        renderEnv.detectedFontName,
+        subtitleStyle
+      );
+      fs.writeFileSync(path.join(workDir, "captions.ass"), assContent, "utf8");
+
+      try {
+        await execFileAsync(
+          "ffmpeg",
+          [
+            "-y",
+            "-i",
+            currentVideoPath,
+            "-vf",
+            "ass=captions.ass",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "22",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "copy",
+            "-movflags",
+            "+faststart",
+            finalMp4Path,
+          ],
+          { cwd: workDir, timeout: 300_000 }
+        );
+      } catch {
+        await execFileAsync(
+          "ffmpeg",
+          [
+            "-y",
+            "-i",
+            currentVideoPath,
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            finalMp4Path,
+          ],
+          { cwd: workDir, timeout: 120_000 }
+        );
+      }
+    } else {
+      updateYoutubeRenderJob(jobId, {
+        progress: 94,
+        stage: "최종 MP4 패키징 중 (자막 굽기 꺼짐 · SRT 별도 제공)...",
+      });
+      await execFileAsync(
+        "ffmpeg",
+        [
+          "-y",
+          "-i",
+          currentVideoPath,
+          "-c",
+          "copy",
+          "-movflags",
+          "+faststart",
+          finalMp4Path,
+        ],
+        { cwd: workDir, timeout: 120_000 }
+      );
+    }
+
+    const saved = createYoutubeVideoRecord({
+      taskId,
+      title: draft.seo.videoTitle || task.title,
+      aspectRatio: draft.aspectRatio,
+      status: "ready",
+      durationSec: totalDuration,
+      fileName: finalFileName,
+      srtContent,
+      scenes: plannedScenes,
+      seo: draft.seo,
+      hasAudio: anyAudioGenerated,
+      modelUsed: draft.modelUsed || "Studio Pro v2",
+    });
+
+    addAgentLog({
+      taskId,
+      agentRole: "개발 AI",
+      stepTitle: `유튜브 스튜디오 MP4 v${saved.version} 렌더링 완료 (${draft.aspectRatio} · ${totalDuration}초)`,
+      content: [
+        `**영상 제목**: ${saved.title}`,
+        `**포맷**: ${draft.aspectRatio === "9:16" ? "9:16 쇼츠 (1080×1920)" : "16:9 롱폼 (1920×1080)"}`,
+        `**길이**: ${totalDuration}초 (${plannedScenes.length}개 장면)`,
+        `**오디오 구성**: 원본소리(${audioMix.originalAudioMode}/${audioMix.originalVolume}%) · 나레이션(${draft.voice}/${audioMix.narrationVolume}%) · BGM(${bgmClip ? `${bgmClip.originalName} ${audioMix.bgmVolume}%` : "없음"})`,
+        `**자막 스타일**: ${subtitleStyle.enabled ? `${subtitleStyle.preset} · 위치 ${subtitleStyle.position} · 크기 ${subtitleStyle.fontSize}` : "화면 굽기 꺼짐 (SRT만 생성)"}`,
+      ].join("\n"),
+    });
+
+    updateYoutubeRenderJob(jobId, {
+      status: "done",
+      progress: 100,
+      stage: `렌더링 완료! (v${saved.version} · ${totalDuration}초 MP4 준비됨)`,
+      videoId: saved.id,
+      errorMessage: null,
+    });
+  } finally {
+    try {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    } catch {
+      // Non-blocking cleanup (keeps clips/ intact for future re-edits!)
     }
   }
 }

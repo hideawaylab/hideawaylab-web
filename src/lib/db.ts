@@ -148,6 +148,103 @@ export interface WorkspaceTaskRecord {
 }
 
 export type YoutubeAspectRatio = "9:16" | "16:9";
+export type YoutubeClipKind = "image" | "video" | "audio";
+export type YoutubeSubtitlePreset = "clean" | "box" | "shorts-bold" | "cinema";
+export type YoutubeSubtitlePosition = "bottom" | "middle" | "top";
+export type YoutubeSubtitleSize = "sm" | "md" | "lg";
+export type YoutubeOriginalAudioMode = "mute" | "duck" | "full";
+export type YoutubeRenderJobStatus = "queued" | "running" | "done" | "error";
+
+export interface YoutubeClipRecord {
+  id: number;
+  taskId: string;
+  sortOrder: number;
+  mediaKind: YoutubeClipKind;
+  originalName: string;
+  fileName: string;
+  thumbFileName: string | null;
+  mimeType: string;
+  sizeBytes: number;
+  durationSec: number;
+  width: number;
+  height: number;
+  hasAudio: boolean;
+  trimStartSec: number;
+  trimEndSec: number;
+  createdAt: string;
+}
+
+export interface YoutubeAudioMixConfig {
+  originalAudioMode: YoutubeOriginalAudioMode;
+  originalVolume: number; // 0..100
+  narrationVolume: number; // 0..100
+  bgmClipId: number | null;
+  bgmVolume: number; // 0..100
+}
+
+export interface YoutubeSubtitleStyleConfig {
+  enabled: boolean;
+  preset: YoutubeSubtitlePreset;
+  position: YoutubeSubtitlePosition;
+  fontSize: YoutubeSubtitleSize;
+  textColor: string; // #RRGGBB
+  outlineColor: string; // #RRGGBB
+  bgBox: boolean;
+}
+
+export interface YoutubeEditableScene {
+  id: string;
+  clipId: number;
+  enabled: boolean;
+  durationSec: number;
+  trimStartSec: number;
+  trimEndSec: number;
+  subtitle: string;
+  narration: string;
+  motion: "zoom-in" | "zoom-out" | "pan-left" | "pan-right" | "static";
+}
+
+export interface YoutubeDraftRecord {
+  taskId: string;
+  aspectRatio: YoutubeAspectRatio;
+  voice: "female" | "male" | "none";
+  audioMix: YoutubeAudioMixConfig;
+  subtitleStyle: YoutubeSubtitleStyleConfig;
+  seo: YoutubeSeoPack;
+  scenes: YoutubeEditableScene[];
+  modelUsed: string | null;
+  updatedAt: string;
+}
+
+export interface YoutubeRenderJobRecord {
+  id: string;
+  taskId: string;
+  status: YoutubeRenderJobStatus;
+  progress: number;
+  stage: string;
+  videoId: number | null;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const DEFAULT_YOUTUBE_AUDIO_MIX: YoutubeAudioMixConfig = {
+  originalAudioMode: "duck",
+  originalVolume: 35,
+  narrationVolume: 100,
+  bgmClipId: null,
+  bgmVolume: 22,
+};
+
+export const DEFAULT_YOUTUBE_SUBTITLE_STYLE: YoutubeSubtitleStyleConfig = {
+  enabled: true,
+  preset: "clean",
+  position: "bottom",
+  fontSize: "md",
+  textColor: "#FFFFFF",
+  outlineColor: "#000000",
+  bgBox: false,
+};
 
 export interface YoutubeScenePlan {
   sceneIndex: number;
@@ -416,11 +513,59 @@ function getDb(): DatabaseSync {
       FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS youtube_clips (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id TEXT NOT NULL,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      media_kind TEXT NOT NULL,
+      original_name TEXT NOT NULL,
+      file_name TEXT NOT NULL,
+      thumb_file_name TEXT,
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      duration_sec REAL NOT NULL DEFAULT 0,
+      width INTEGER NOT NULL DEFAULT 0,
+      height INTEGER NOT NULL DEFAULT 0,
+      has_audio INTEGER NOT NULL DEFAULT 0,
+      trim_start_sec REAL NOT NULL DEFAULT 0,
+      trim_end_sec REAL NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS youtube_drafts (
+      task_id TEXT PRIMARY KEY,
+      aspect_ratio TEXT NOT NULL DEFAULT '16:9',
+      voice TEXT NOT NULL DEFAULT 'female',
+      audio_mix_json TEXT NOT NULL,
+      subtitle_style_json TEXT NOT NULL,
+      seo_json TEXT NOT NULL,
+      scenes_json TEXT NOT NULL,
+      model_used TEXT,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS youtube_render_jobs (
+      id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'queued',
+      progress INTEGER NOT NULL DEFAULT 0,
+      stage TEXT NOT NULL DEFAULT '렌더링 준비 중',
+      video_id INTEGER,
+      error_message TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+    );
+
     CREATE INDEX IF NOT EXISTS idx_agent_logs_task_id ON agent_logs(task_id);
     CREATE INDEX IF NOT EXISTS idx_project_messages_task_id ON project_messages(task_id);
     CREATE INDEX IF NOT EXISTS idx_generated_apps_task_id ON generated_apps(task_id);
     CREATE INDEX IF NOT EXISTS idx_generated_apps_slug ON generated_apps(slug);
     CREATE INDEX IF NOT EXISTS idx_youtube_videos_task_id ON youtube_videos(task_id);
+    CREATE INDEX IF NOT EXISTS idx_youtube_clips_task_id ON youtube_clips(task_id, sort_order);
+    CREATE INDEX IF NOT EXISTS idx_youtube_render_jobs_task_id ON youtube_render_jobs(task_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_guest_usage_date_session ON guest_usage(usage_date, session_id);
     CREATE INDEX IF NOT EXISTS idx_guest_usage_date_ip ON guest_usage(usage_date, ip_hash);
@@ -1468,4 +1613,377 @@ export function recordGuestUsage(
     `INSERT INTO guest_usage (usage_date, session_id, ip_hash, action, created_at)
      VALUES (?, ?, ?, ?, ?)`
   ).run(today, sessionId, ipHash, action, now);
+}
+
+// === YouTube Studio Pro (Clip Bin, Editable Draft, Async Render Jobs) ===
+
+interface RawYoutubeClipRow {
+  id: number;
+  task_id: string;
+  sort_order: number;
+  media_kind: string;
+  original_name: string;
+  file_name: string;
+  thumb_file_name: string | null;
+  mime_type: string;
+  size_bytes: number;
+  duration_sec: number;
+  width: number;
+  height: number;
+  has_audio: number;
+  trim_start_sec: number;
+  trim_end_sec: number;
+  created_at: string;
+}
+
+function mapYoutubeClipRow(row: RawYoutubeClipRow): YoutubeClipRecord {
+  const kind: YoutubeClipKind =
+    row.media_kind === "video" || row.media_kind === "audio"
+      ? row.media_kind
+      : "image";
+  return {
+    id: row.id,
+    taskId: row.task_id,
+    sortOrder: row.sort_order ?? 0,
+    mediaKind: kind,
+    originalName: row.original_name,
+    fileName: row.file_name,
+    thumbFileName: row.thumb_file_name ?? null,
+    mimeType: row.mime_type,
+    sizeBytes: row.size_bytes ?? 0,
+    durationSec: row.duration_sec ?? 0,
+    width: row.width ?? 0,
+    height: row.height ?? 0,
+    hasAudio: row.has_audio === 1,
+    trimStartSec: row.trim_start_sec ?? 0,
+    trimEndSec: row.trim_end_sec ?? 0,
+    createdAt: row.created_at,
+  };
+}
+
+export function listYoutubeClips(
+  taskId: string,
+  filterKind?: "visual" | "audio"
+): YoutubeClipRecord[] {
+  const db = getDb();
+  const sql =
+    filterKind === "audio"
+      ? "SELECT * FROM youtube_clips WHERE task_id = ? AND media_kind = 'audio' ORDER BY sort_order ASC, id ASC"
+      : filterKind === "visual"
+        ? "SELECT * FROM youtube_clips WHERE task_id = ? AND media_kind != 'audio' ORDER BY sort_order ASC, id ASC"
+        : "SELECT * FROM youtube_clips WHERE task_id = ? ORDER BY sort_order ASC, id ASC";
+  const rows = db.prepare(sql).all(taskId) as unknown as RawYoutubeClipRow[];
+  return rows.map(mapYoutubeClipRow);
+}
+
+export function getYoutubeClip(
+  clipId: number,
+  taskId: string
+): YoutubeClipRecord | null {
+  const db = getDb();
+  const row = db
+    .prepare("SELECT * FROM youtube_clips WHERE id = ? AND task_id = ?")
+    .get(clipId, taskId) as RawYoutubeClipRow | undefined;
+  return row ? mapYoutubeClipRow(row) : null;
+}
+
+export function addYoutubeClip(params: {
+  taskId: string;
+  mediaKind: YoutubeClipKind;
+  originalName: string;
+  fileName: string;
+  thumbFileName?: string | null;
+  mimeType: string;
+  sizeBytes: number;
+  durationSec: number;
+  width?: number;
+  height?: number;
+  hasAudio?: boolean;
+}): YoutubeClipRecord {
+  const db = getDb();
+  const maxRow = db
+    .prepare(
+      "SELECT COALESCE(MAX(sort_order), -1) as max_order FROM youtube_clips WHERE task_id = ?"
+    )
+    .get(params.taskId) as { max_order: number } | undefined;
+  const nextOrder = (maxRow?.max_order ?? -1) + 1;
+  const now = new Date().toISOString();
+
+  const res = db
+    .prepare(
+      `INSERT INTO youtube_clips (
+        task_id, sort_order, media_kind, original_name, file_name,
+        thumb_file_name, mime_type, size_bytes, duration_sec,
+        width, height, has_audio, trim_start_sec, trim_end_sec, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`
+    )
+    .run(
+      params.taskId,
+      nextOrder,
+      params.mediaKind,
+      params.originalName,
+      params.fileName,
+      params.thumbFileName ?? null,
+      params.mimeType,
+      params.sizeBytes,
+      params.durationSec,
+      params.width ?? 0,
+      params.height ?? 0,
+      params.hasAudio ? 1 : 0,
+      now
+    );
+
+  const insertedId = Number(res.lastInsertRowid);
+  return getYoutubeClip(insertedId, params.taskId)!;
+}
+
+export function reorderYoutubeClips(taskId: string, clipIds: number[]): void {
+  const db = getDb();
+  const stmt = db.prepare(
+    "UPDATE youtube_clips SET sort_order = ? WHERE id = ? AND task_id = ?"
+  );
+  for (let i = 0; i < clipIds.length; i += 1) {
+    stmt.run(i, clipIds[i], taskId);
+  }
+}
+
+export function updateYoutubeClipTrim(
+  clipId: number,
+  taskId: string,
+  trimStartSec: number,
+  trimEndSec: number
+): YoutubeClipRecord | null {
+  const db = getDb();
+  db.prepare(
+    "UPDATE youtube_clips SET trim_start_sec = ?, trim_end_sec = ? WHERE id = ? AND task_id = ?"
+  ).run(
+    Math.max(0, Number(trimStartSec) || 0),
+    Math.max(0, Number(trimEndSec) || 0),
+    clipId,
+    taskId
+  );
+  return getYoutubeClip(clipId, taskId);
+}
+
+export function deleteYoutubeClip(clipId: number, taskId: string): boolean {
+  const db = getDb();
+  const res = db
+    .prepare("DELETE FROM youtube_clips WHERE id = ? AND task_id = ?")
+    .run(clipId, taskId);
+  return Number(res.changes) > 0;
+}
+
+export function clearYoutubeClipsForTask(taskId: string): number {
+  const db = getDb();
+  const res = db
+    .prepare("DELETE FROM youtube_clips WHERE task_id = ?")
+    .run(taskId);
+  return Number(res.changes);
+}
+
+interface RawYoutubeDraftRow {
+  task_id: string;
+  aspect_ratio: string;
+  voice: string;
+  audio_mix_json: string;
+  subtitle_style_json: string;
+  seo_json: string;
+  scenes_json: string;
+  model_used: string | null;
+  updated_at: string;
+}
+
+export function getYoutubeDraft(taskId: string): YoutubeDraftRecord | null {
+  const db = getDb();
+  const row = db
+    .prepare("SELECT * FROM youtube_drafts WHERE task_id = ?")
+    .get(taskId) as RawYoutubeDraftRow | undefined;
+  if (!row) return null;
+
+  const audioMix = {
+    ...DEFAULT_YOUTUBE_AUDIO_MIX,
+    ...(parseJsonObject<Partial<YoutubeAudioMixConfig>>(row.audio_mix_json) ??
+      {}),
+  };
+  const subtitleStyle = {
+    ...DEFAULT_YOUTUBE_SUBTITLE_STYLE,
+    ...(parseJsonObject<Partial<YoutubeSubtitleStyleConfig>>(
+      row.subtitle_style_json
+    ) ?? {}),
+  };
+  const seo = parseJsonObject<YoutubeSeoPack>(row.seo_json) ?? {
+    videoTitle: "유튜브 영상",
+    description: "",
+    tags: [],
+    thumbnailCopy: "",
+  };
+  let scenes: YoutubeEditableScene[] = [];
+  try {
+    const parsed = JSON.parse(row.scenes_json);
+    if (Array.isArray(parsed)) {
+      scenes = parsed as YoutubeEditableScene[];
+    }
+  } catch {
+    scenes = [];
+  }
+
+  return {
+    taskId: row.task_id,
+    aspectRatio: row.aspect_ratio === "9:16" ? "9:16" : "16:9",
+    voice:
+      row.voice === "male" || row.voice === "none" ? row.voice : "female",
+    audioMix,
+    subtitleStyle,
+    seo,
+    scenes,
+    modelUsed: row.model_used ?? null,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function upsertYoutubeDraft(params: {
+  taskId: string;
+  aspectRatio: YoutubeAspectRatio;
+  voice: "female" | "male" | "none";
+  audioMix: YoutubeAudioMixConfig;
+  subtitleStyle: YoutubeSubtitleStyleConfig;
+  seo: YoutubeSeoPack;
+  scenes: YoutubeEditableScene[];
+  modelUsed?: string | null;
+}): YoutubeDraftRecord {
+  const db = getDb();
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO youtube_drafts (
+      task_id, aspect_ratio, voice, audio_mix_json, subtitle_style_json,
+      seo_json, scenes_json, model_used, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(task_id) DO UPDATE SET
+      aspect_ratio = excluded.aspect_ratio,
+      voice = excluded.voice,
+      audio_mix_json = excluded.audio_mix_json,
+      subtitle_style_json = excluded.subtitle_style_json,
+      seo_json = excluded.seo_json,
+      scenes_json = excluded.scenes_json,
+      model_used = COALESCE(excluded.model_used, youtube_drafts.model_used),
+      updated_at = excluded.updated_at`
+  ).run(
+    params.taskId,
+    params.aspectRatio,
+    params.voice,
+    JSON.stringify(params.audioMix),
+    JSON.stringify(params.subtitleStyle),
+    JSON.stringify(params.seo),
+    JSON.stringify(params.scenes),
+    params.modelUsed ?? null,
+    now
+  );
+
+  return getYoutubeDraft(params.taskId)!;
+}
+
+interface RawYoutubeRenderJobRow {
+  id: string;
+  task_id: string;
+  status: string;
+  progress: number;
+  stage: string;
+  video_id: number | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapRenderJobRow(row: RawYoutubeRenderJobRow): YoutubeRenderJobRecord {
+  const status: YoutubeRenderJobStatus =
+    row.status === "running" ||
+    row.status === "done" ||
+    row.status === "error"
+      ? row.status
+      : "queued";
+  return {
+    id: row.id,
+    taskId: row.task_id,
+    status,
+    progress: Math.max(0, Math.min(100, row.progress ?? 0)),
+    stage: row.stage || "",
+    videoId: row.video_id ?? null,
+    errorMessage: row.error_message ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function createYoutubeRenderJob(
+  taskId: string,
+  stage = "렌더링 대기 중..."
+): YoutubeRenderJobRecord {
+  const db = getDb();
+  const id = `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO youtube_render_jobs (
+      id, task_id, status, progress, stage, video_id, error_message, created_at, updated_at
+    ) VALUES (?, ?, 'queued', 0, ?, NULL, NULL, ?, ?)`
+  ).run(id, taskId, stage, now, now);
+  return getYoutubeRenderJob(id, taskId)!;
+}
+
+export function updateYoutubeRenderJob(
+  jobId: string,
+  updates: {
+    status?: YoutubeRenderJobStatus;
+    progress?: number;
+    stage?: string;
+    videoId?: number | null;
+    errorMessage?: string | null;
+  }
+): void {
+  const db = getDb();
+  const existing = db
+    .prepare("SELECT * FROM youtube_render_jobs WHERE id = ?")
+    .get(jobId) as RawYoutubeRenderJobRow | undefined;
+  if (!existing) return;
+
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE youtube_render_jobs
+     SET status = ?, progress = ?, stage = ?, video_id = ?, error_message = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(
+    updates.status ?? existing.status,
+    updates.progress !== undefined
+      ? Math.max(0, Math.min(100, Math.round(updates.progress)))
+      : existing.progress,
+    updates.stage ?? existing.stage,
+    updates.videoId !== undefined ? updates.videoId : existing.video_id,
+    updates.errorMessage !== undefined
+      ? updates.errorMessage
+      : existing.error_message,
+    now,
+    jobId
+  );
+}
+
+export function getYoutubeRenderJob(
+  jobId: string,
+  taskId: string
+): YoutubeRenderJobRecord | null {
+  const db = getDb();
+  const row = db
+    .prepare("SELECT * FROM youtube_render_jobs WHERE id = ? AND task_id = ?")
+    .get(jobId, taskId) as RawYoutubeRenderJobRow | undefined;
+  return row ? mapRenderJobRow(row) : null;
+}
+
+export function getLatestYoutubeRenderJob(
+  taskId: string
+): YoutubeRenderJobRecord | null {
+  const db = getDb();
+  const row = db
+    .prepare(
+      "SELECT * FROM youtube_render_jobs WHERE task_id = ? ORDER BY created_at DESC LIMIT 1"
+    )
+    .get(taskId) as RawYoutubeRenderJobRow | undefined;
+  return row ? mapRenderJobRow(row) : null;
 }

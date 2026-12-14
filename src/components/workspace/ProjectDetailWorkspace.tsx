@@ -2125,13 +2125,15 @@ export function ProjectDetailWorkspace({
             </div>
           )}
 
-          {/* TAB 4: YouTube Video Production Studio */}
+          {/* TAB 4: YouTube Video Production Studio Pro */}
           {activeTab === "youtube" && (
             <YoutubeStudioPanel
               taskId={task.id}
+              taskTitle={task.title}
               isAuthenticated={isAuthenticated}
               isGuest={isGuest}
               hasGeminiApiKey={hasGeminiApiKey}
+              isOpenAiConnected={isOpenAiConnected}
               initialVideos={initialVideos}
               initialRenderEnv={youtubeRenderEnv}
             />

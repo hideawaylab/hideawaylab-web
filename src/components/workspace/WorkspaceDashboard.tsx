@@ -908,9 +908,22 @@ export function WorkspaceDashboard({
                 }`}
               >
                 <Paperclip className="h-3.5 w-3.5" />
-                <span>파일 · URL 첨부</span>
+                <span>참고 파일 · URL 첨부</span>
               </button>
             </div>
+
+            {projectType === "youtube" && (
+              <div className="rounded-xl border border-rose-400/25 bg-rose-500/[0.07] px-3.5 py-2.5 text-[11px] leading-relaxed text-rose-100/90">
+                🎬 <strong>여행 영상 · 대용량 클립 업로드 안내:</strong> 여러 개의
+                큰 동영상(파일당 최대 300MB · 최대 25개)과 배경음악(BGM)은 위 5MB
+                참고 첨부가 아니라, 먼저 영상 주제만 입력해 프로젝트를 시작하신 뒤
+                바로 열리는{" "}
+                <strong className="text-white">
+                  [유튜브 스튜디오 PRO] 클립 보관함
+                </strong>
+                에서 분할 업로드하고 제목·자막·스타일을 직접 수정하실 수 있습니다.
+              </div>
+            )}
 
             {(showToolsRow || attachedFile || referenceUrlsInput.trim()) && (
               <div className="grid gap-3 rounded-xl border border-teal-400/20 bg-black/35 p-3.5 sm:grid-cols-2">
