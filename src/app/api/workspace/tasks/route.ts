@@ -19,10 +19,12 @@ import {
   ALLOWED_MODES,
   ALLOWED_PROJECT_TYPES,
   ALLOWED_WORKER_MODELS,
+  isAnyAiConfigured,
   isGeminiConfigured,
   runTaskOrchestration,
   type UploadedAttachment,
 } from "@/lib/ai-orchestrator";
+import { isProviderConfigured } from "@/lib/ai-providers";
 
 const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024;
 const MAX_TEXT_FILE_CHARS = 18000;
@@ -277,7 +279,21 @@ export async function POST(request: Request) {
       ? parsedRounds
       : 2;
 
-  if (!isGeminiConfigured()) {
+  const wantsOpenAi =
+    leaderModel.startsWith("provider:openai") ||
+    workerModel.startsWith("provider:openai");
+
+  if (!isGuest && wantsOpenAi && !isProviderConfigured("openai")) {
+    return NextResponse.json(
+      {
+        error:
+          "유료 ChatGPT 모드를 사용하려면 오라클 서버 .env.local에 OPENAI_API_KEY를 설정하고 서버를 재시작해 주세요.",
+      },
+      { status: 400 }
+    );
+  }
+
+  if (isGuest ? !isGeminiConfigured() : !isAnyAiConfigured()) {
     return NextResponse.json(
       {
         error:

@@ -9,9 +9,11 @@ import {
 import {
   ALLOWED_LEADER_MODELS,
   FOLLOWUP_AGENTS,
+  isAnyAiConfigured,
   isGeminiConfigured,
   sendProjectFollowUp,
 } from "@/lib/ai-orchestrator";
+import { isProviderConfigured } from "@/lib/ai-providers";
 
 interface RouteContext {
   params: Promise<{ id: string }>;
@@ -47,9 +49,9 @@ export async function POST(request: Request, context: RouteContext) {
     }
   }
 
-  if (!isGeminiConfigured()) {
+  if (actor.kind === "guest" ? !isGeminiConfigured() : !isAnyAiConfigured()) {
     return NextResponse.json(
-      { error: "GEMINI_API_KEY가 서버에 설정되지 않았습니다." },
+      { error: "AI API 키가 서버에 설정되지 않았습니다." },
       { status: 503 }
     );
   }
@@ -93,6 +95,20 @@ export async function POST(request: Request, context: RouteContext) {
         (ALLOWED_LEADER_MODELS as readonly string[]).includes(payload.model)
       ? payload.model
       : undefined;
+
+  if (
+    !isGuest &&
+    modelOverride?.startsWith("provider:openai") &&
+    !isProviderConfigured("openai")
+  ) {
+    return NextResponse.json(
+      {
+        error:
+          "유료 ChatGPT 모델을 사용하려면 서버 .env.local에 OPENAI_API_KEY를 설정하고 재시작해 주세요.",
+      },
+      { status: 400 }
+    );
+  }
 
   if (actor.kind === "guest") {
     recordGuestUsage(actor.guestId, actor.ipHash, "chat");

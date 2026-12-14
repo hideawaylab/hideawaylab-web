@@ -49,7 +49,7 @@ export default async function WorkspacePage({
         guestQuota={guestQuota}
         initialPipeline={initialPipeline}
         initialTasks={initialTasks}
-        providerStatuses={providerStatuses}
+        providerStatuses={providerStatuses.filter((p) => p.id === "gemini")}
         hasGeminiApiKey={isGeminiConfigured()}
       />
     );

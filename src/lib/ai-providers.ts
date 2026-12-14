@@ -19,11 +19,17 @@ export interface ProviderStatusInfo {
   tierNote: string;
 }
 
+export interface ExternalProviderImage {
+  mimeType: string;
+  base64Data: string;
+}
+
 export interface ExternalProviderRequest {
   provider: Exclude<AiProviderId, "gemini">;
   systemInstruction: string;
   prompt: string;
   model?: string;
+  images?: ExternalProviderImage[];
   maxOutputTokens?: number;
   jsonMode?: boolean;
   timeoutMs?: number;
@@ -33,6 +39,57 @@ export interface ExternalProviderResponse {
   provider: Exclude<AiProviderId, "gemini">;
   modelUsed: string;
   outputText: string;
+}
+
+const PAID_MODEL_IDS = new Set([
+  "provider:openai",
+  "provider:openai-mini",
+  "provider:anthropic",
+  "gemini-4-neon",
+  "gemini-4-argon",
+]);
+
+/**
+ * Returns true if the given model ID incurs paid API billing (CEO-only).
+ * Guest sessions are strictly forbidden from ever invoking paid models.
+ */
+export function isPaidModelId(model: string | null | undefined): boolean {
+  if (!model) return false;
+  return PAID_MODEL_IDS.has(model.trim());
+}
+
+/**
+ * Resolves a virtual model selector (e.g. `provider:openai`, `provider:openai-mini`)
+ * into its concrete external provider and model string.
+ */
+export function resolveExternalModelSpec(modelId: string): {
+  provider: Exclude<AiProviderId, "gemini">;
+  model?: string;
+} | null {
+  switch (modelId) {
+    case "provider:openai":
+      return {
+        provider: "openai",
+        model: process.env.OPENAI_MODEL?.trim() || "gpt-4o",
+      };
+    case "provider:openai-mini":
+      return {
+        provider: "openai",
+        model: process.env.OPENAI_MINI_MODEL?.trim() || "gpt-4o-mini",
+      };
+    case "provider:anthropic":
+      return {
+        provider: "anthropic",
+        model: getDefaultModelForProvider("anthropic"),
+      };
+    case "provider:openrouter":
+      return {
+        provider: "openrouter",
+        model: getDefaultModelForProvider("openrouter"),
+      };
+    default:
+      return null;
+  }
 }
 
 export function isProviderConfigured(provider: AiProviderId): boolean {
@@ -125,6 +182,28 @@ export async function callExternalProvider(
         throw new Error("OPENAI_API_KEY가 서버에 설정되지 않았습니다.");
       }
       const model = req.model || getDefaultModelForProvider("openai");
+      const hasJsonWord =
+        /json/i.test(req.systemInstruction) || /json/i.test(req.prompt);
+      const systemContent =
+        req.jsonMode && !hasJsonWord
+          ? `${req.systemInstruction}\n\n반드시 유효한 JSON 객체만 출력하세요.`
+          : req.systemInstruction;
+
+      const userContent =
+        req.images && req.images.length > 0
+          ? [
+              { type: "text", text: req.prompt },
+              ...req.images.map((img) => ({
+                type: "image_url",
+                image_url: {
+                  url: `data:${img.mimeType};base64,${img.base64Data}`,
+                },
+              })),
+            ]
+          : req.prompt;
+
+      const maxCompletionTokens = Math.min(16384, req.maxOutputTokens ?? 2048);
+
       const res = await fetch("https://api.openai.com/v1/chat/completions", {
         method: "POST",
         headers: {
@@ -134,10 +213,10 @@ export async function callExternalProvider(
         body: JSON.stringify({
           model,
           messages: [
-            { role: "system", content: req.systemInstruction },
-            { role: "user", content: req.prompt },
+            { role: "system", content: systemContent },
+            { role: "user", content: userContent },
           ],
-          max_tokens: req.maxOutputTokens ?? 2048,
+          max_completion_tokens: maxCompletionTokens,
           ...(req.jsonMode ? { response_format: { type: "json_object" } } : {}),
         }),
         signal: controller.signal,

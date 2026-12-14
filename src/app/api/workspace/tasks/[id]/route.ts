@@ -10,6 +10,7 @@ import {
   updateTask,
 } from "@/lib/db";
 import {
+  isAnyAiConfigured,
   isGeminiConfigured,
   reviseTaskWithFeedback,
   runGuidedDebateRound,
@@ -110,9 +111,9 @@ export async function PATCH(request: Request, context: RouteContext) {
       );
     }
 
-    if (!isGeminiConfigured()) {
+    if (actor.kind === "guest" ? !isGeminiConfigured() : !isAnyAiConfigured()) {
       return NextResponse.json(
-        { error: "GEMINI_API_KEY가 서버에 설정되지 않았습니다." },
+        { error: "AI API 키가 서버에 설정되지 않았습니다." },
         { status: 503 }
       );
     }
@@ -142,9 +143,9 @@ export async function PATCH(request: Request, context: RouteContext) {
       );
     }
 
-    if (!isGeminiConfigured()) {
+    if (actor.kind === "guest" ? !isGeminiConfigured() : !isAnyAiConfigured()) {
       return NextResponse.json(
-        { error: "GEMINI_API_KEY가 서버에 설정되지 않았습니다." },
+        { error: "AI API 키가 서버에 설정되지 않았습니다." },
         { status: 503 }
       );
     }
@@ -165,9 +166,9 @@ export async function PATCH(request: Request, context: RouteContext) {
   }
 
   if (payload.action === "retry") {
-    if (!isGeminiConfigured()) {
+    if (actor.kind === "guest" ? !isGeminiConfigured() : !isAnyAiConfigured()) {
       return NextResponse.json(
-        { error: "GEMINI_API_KEY가 서버에 설정되지 않았습니다." },
+        { error: "AI API 키가 서버에 설정되지 않았습니다." },
         { status: 503 }
       );
     }

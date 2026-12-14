@@ -33,12 +33,18 @@ export default async function WorkspaceProjectDetailPage({
 
   const youtubeRenderEnv = await checkYoutubeRenderEnv();
 
+  const allProviders = getProviderStatuses();
+  const visibleProviders =
+    actor.kind === "ceo"
+      ? allProviders
+      : allProviders.filter((p) => p.id === "gemini");
+
   return (
     <ProjectDetailWorkspace
       mode={actor.kind === "ceo" ? "authenticated" : "guest"}
       ceoEmail={actor.kind === "ceo" ? actor.email : undefined}
       guestQuota={guestQuota}
-      providerStatuses={getProviderStatuses()}
+      providerStatuses={visibleProviders}
       initialTask={bundle.task}
       initialMessages={bundle.messages}
       initialApps={bundle.apps}

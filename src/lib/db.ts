@@ -13,11 +13,15 @@ export type LeaderModelId =
   | "gemini-3.5-flash-lite"
   | "gemini-3.1-flash-lite"
   | "gemini-4-argon"
-  | "gemini-4-neon";
+  | "gemini-4-neon"
+  | "provider:openai"
+  | "provider:openai-mini";
 export type WorkerModelId =
   | "gemini-3.5-flash-lite"
   | "gemini-3.1-flash-lite"
-  | "gemini-4-hydrogen";
+  | "gemini-4-hydrogen"
+  | "provider:openai"
+  | "provider:openai-mini";
 export type ReviewVerdict = "PASS" | "REJECT" | "MEETING";
 export type TaskStatus = "진행 중" | "승인 대기" | "회의 소집" | "완료" | "오류";
 export type TaskCategory =

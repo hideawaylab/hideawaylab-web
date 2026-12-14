@@ -30,7 +30,7 @@ import {
 import { BrandMark } from "@/components/Navbar";
 import { logoutAction } from "@/app/workspace/actions";
 import { ProjectDetailWorkspace } from "./ProjectDetailWorkspace";
-import type { ProviderStatusInfo } from "@/lib/ai-providers";
+import { isPaidModelId, type ProviderStatusInfo } from "@/lib/ai-providers";
 import type {
   GuestQuotaStatus,
   LeaderModelId,
@@ -137,6 +137,9 @@ export function WorkspaceDashboard({
   const isCeo = mode === "authenticated";
   const isGuest = mode === "guest";
   const isAuthenticated = isCeo || isGuest;
+  const isOpenAiConnected =
+    isCeo &&
+    providerStatuses.some((p) => p.id === "openai" && p.configured);
 
   const [tasks, setTasks] = useState<WorkspaceTaskRecord[]>(
     isAuthenticated ? initialTasks : previewTasks
@@ -195,6 +198,21 @@ export function WorkspaceDashboard({
         />
       );
     }
+  }
+
+  const isPaidModeSelected =
+    isCeo && (isPaidModelId(leaderModel) || isPaidModelId(workerModel));
+
+  function handleSelectFreeTier() {
+    setLeaderModel("gemini-4-hydrogen");
+    setWorkerModel("gemini-3.5-flash-lite");
+  }
+
+  function handleSelectPaidChatGptTier() {
+    if (!isOpenAiConnected) return;
+    setLeaderModel("provider:openai");
+    setWorkerModel("provider:openai-mini");
+    setCrossCheckEnabled(true);
   }
 
   function handleSwitchProjectType(nextType: ProjectType) {
@@ -561,11 +579,78 @@ export function WorkspaceDashboard({
           </h1>
           <p className="mt-1 text-xs text-zinc-400">
             {projectType === "youtube"
-              ? "3초 후킹 오프닝, 나레이션 대본, 타임코드 자막 스토리보드, 썸네일 문구, SEO 제목·태그까지 한 번에 제작합니다. (Phase D에서 사진·영상 업로드 기반 MP4 자동 렌더링 엔진이 추가됩니다)"
+              ? "3초 후킹 오프닝, 나레이션 대본, 타임코드 자막 스토리보드, 썸네일 문구, SEO 태그 기획 후 상세 작업실에서 사진·영상 업로드 기반 1080p MP4 자동 렌더링까지 바로 완료합니다."
               : projectType === "general"
                 ? "앱 개발로 억지 연결하지 않고 질문 자체에 정확히 답합니다. 완료 후 상세 창으로 바로 이동해 연속 대화를 이어갈 수 있습니다."
                 : "기보유 무료 서버(오라클·hideawaylab.kr) 기준으로 0원 파일럿 기획과 재무 분석을 완료한 뒤, 상세 창에서 바로 앱 코드까지 생성할 수 있습니다."}
           </p>
+
+          {/* CEO-only Free (0원) vs Paid (ChatGPT API) Quality Comparison Switcher */}
+          {isCeo && (
+            <div
+              className={`mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs ${
+                isPaidModeSelected
+                  ? "border-amber-400/40 bg-amber-500/10"
+                  : "border-emerald-400/25 bg-black/35"
+              }`}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-zinc-200">
+                  CEO AI 버전 선택
+                </span>
+                <div className="inline-flex rounded-lg border border-white/12 bg-black/55 p-0.5">
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={handleSelectFreeTier}
+                    className={`rounded-md px-3 py-1 font-semibold transition ${
+                      !isPaidModeSelected
+                        ? "bg-emerald-500/25 text-emerald-100"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    🆓 무료 버전 (0원 · Gemini)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSubmitting || !isOpenAiConnected}
+                    onClick={handleSelectPaidChatGptTier}
+                    title={
+                      isOpenAiConnected
+                        ? "유료 OpenAI ChatGPT API(gpt-4o / gpt-4o-mini)로 실행하고 Gemini와 교차 검증합니다."
+                        : "오라클 서버 .env.local에 OPENAI_API_KEY를 설정하고 재시작하면 활성화됩니다."
+                    }
+                    className={`rounded-md px-3 py-1 font-semibold transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                      isPaidModeSelected
+                        ? "bg-amber-400/25 text-amber-100"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    💎 유료 버전 (ChatGPT API
+                    {isOpenAiConnected ? "" : " · 미연결"})
+                  </button>
+                </div>
+              </div>
+              <span
+                className={`text-[11px] ${
+                  isPaidModeSelected ? "text-amber-200" : "text-zinc-400"
+                }`}
+              >
+                {isPaidModeSelected
+                  ? "유료 과금 활성 · ChatGPT(gpt-4o/mini) + Gemini 크로스체크 (CEO 전용 · 게스트 차단)"
+                  : "0원 무료 모드 · 유료 OpenAI 호출 완전 차단 (게스트는 항상 무료 버전 고정)"}
+              </span>
+            </div>
+          )}
+
+          {isGuest && (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-400/25 bg-sky-500/10 px-3.5 py-2 text-[11px] text-sky-200">
+              <span>
+                🆓 게스트 체험 모드는 <strong>무료 경량 버전(Flash-Lite)</strong>
+                으로만 안전하게 실행됩니다. (유료 API 접근 차단)
+              </span>
+            </div>
+          )}
 
           <form onSubmit={handleAddDirective} className="mt-4 space-y-3">
             <div className="flex flex-col gap-3 sm:flex-row">
@@ -659,27 +744,57 @@ export function WorkspaceDashboard({
                   }
                   className="bg-transparent font-medium text-white focus:outline-none disabled:opacity-60"
                 >
-                  <option value="gemini-4-hydrogen" className="bg-[#101217]">
-                    Hydrogen High (무료 최상위 · 429 폴백)
-                  </option>
-                  <option
-                    value="gemini-3.5-flash-lite"
-                    className="bg-[#101217]"
-                  >
-                    Flash-Lite (무료 · 가장 안정적)
-                  </option>
-                  <option
-                    value="gemini-3.1-flash-lite"
-                    className="bg-[#101217]"
-                  >
-                    3.1 Flash-Lite (무료 · 경량)
-                  </option>
-                  <option value="gemini-4-neon" className="bg-[#101217]">
-                    Gemini 4 Neon High (유료 Paid 전용)
-                  </option>
-                  <option value="gemini-4-argon" className="bg-[#101217]">
-                    Gemini 4 Argon (유료 Paid 전용)
-                  </option>
+                  {isGuest ? (
+                    <option
+                      value="gemini-3.5-flash-lite"
+                      className="bg-[#101217]"
+                    >
+                      Flash-Lite (게스트 무료 전용)
+                    </option>
+                  ) : (
+                    <>
+                      <option
+                        value="gemini-4-hydrogen"
+                        className="bg-[#101217]"
+                      >
+                        🆓 Hydrogen High (무료 최상위 · 429 폴백)
+                      </option>
+                      <option
+                        value="gemini-3.5-flash-lite"
+                        className="bg-[#101217]"
+                      >
+                        🆓 Flash-Lite (무료 · 가장 안정적)
+                      </option>
+                      <option
+                        value="gemini-3.1-flash-lite"
+                        className="bg-[#101217]"
+                      >
+                        🆓 3.1 Flash-Lite (무료 · 경량)
+                      </option>
+                      <option
+                        value="provider:openai"
+                        disabled={!isOpenAiConnected}
+                        className="bg-[#101217]"
+                      >
+                        💎 ChatGPT gpt-4o (유료{" "}
+                        {isOpenAiConnected ? "연결됨" : "키 미연결"})
+                      </option>
+                      <option
+                        value="provider:openai-mini"
+                        disabled={!isOpenAiConnected}
+                        className="bg-[#101217]"
+                      >
+                        💎 ChatGPT gpt-4o-mini (유료 가성비{" "}
+                        {isOpenAiConnected ? "연결됨" : "키 미연결"})
+                      </option>
+                      <option value="gemini-4-neon" className="bg-[#101217]">
+                        💎 Gemini 4 Neon High (유료 Paid 전용)
+                      </option>
+                      <option value="gemini-4-argon" className="bg-[#101217]">
+                        💎 Gemini 4 Argon (유료 Paid 전용)
+                      </option>
+                    </>
+                  )}
                 </select>
               </label>
 
@@ -693,7 +808,7 @@ export function WorkspaceDashboard({
                       ? "border-indigo-400/45 bg-indigo-500/20 text-indigo-100"
                       : "border-white/10 bg-black/30 text-zinc-400 hover:text-zinc-200"
                   }`}
-                  title="켜면 1차 보고서 작성 후 전략·기술 독립 감사 AI(ChatGPT/Claude/OpenRouter/Gemini High)가 서로 크로스체크한 뒤 최종 통합합니다."
+                  title="켜면 1차 보고서 작성 후 전략·기술 독립 감사 AI가 서로 크로스체크한 뒤 최종 통합합니다. 무료 모드에서는 0원 모델만, 유료 모드에서는 ChatGPT↔Gemini 교차검증을 사용합니다."
                 >
                   <ShieldCheck className="h-3.5 w-3.5" />
                   <span>
@@ -708,27 +823,57 @@ export function WorkspaceDashboard({
                 <span>실무 4인</span>
                 <select
                   value={workerModel}
-                  disabled={isSubmitting}
+                  disabled={isSubmitting || isGuest}
                   onChange={(e) =>
                     setWorkerModel(e.target.value as WorkerModelId)
                   }
-                  className="bg-transparent font-medium text-zinc-100 focus:outline-none"
+                  className="bg-transparent font-medium text-zinc-100 focus:outline-none disabled:opacity-60"
                 >
-                  <option
-                    value="gemini-3.5-flash-lite"
-                    className="bg-[#101217]"
-                  >
-                    Flash-Lite (무료 · 기본)
-                  </option>
-                  <option
-                    value="gemini-3.1-flash-lite"
-                    className="bg-[#101217]"
-                  >
-                    3.1 Flash-Lite (무료 · 경량)
-                  </option>
-                  <option value="gemini-4-hydrogen" className="bg-[#101217]">
-                    Hydrogen (상향 · 자동 폴백)
-                  </option>
+                  {isGuest ? (
+                    <option
+                      value="gemini-3.5-flash-lite"
+                      className="bg-[#101217]"
+                    >
+                      Flash-Lite (게스트 무료 전용)
+                    </option>
+                  ) : (
+                    <>
+                      <option
+                        value="gemini-3.5-flash-lite"
+                        className="bg-[#101217]"
+                      >
+                        🆓 Flash-Lite (무료 · 기본)
+                      </option>
+                      <option
+                        value="gemini-3.1-flash-lite"
+                        className="bg-[#101217]"
+                      >
+                        🆓 3.1 Flash-Lite (무료 · 경량)
+                      </option>
+                      <option
+                        value="gemini-4-hydrogen"
+                        className="bg-[#101217]"
+                      >
+                        🆓 Hydrogen (무료 상향 · 폴백)
+                      </option>
+                      <option
+                        value="provider:openai-mini"
+                        disabled={!isOpenAiConnected}
+                        className="bg-[#101217]"
+                      >
+                        💎 ChatGPT gpt-4o-mini (유료 가성비{" "}
+                        {isOpenAiConnected ? "연결됨" : "키 미연결"})
+                      </option>
+                      <option
+                        value="provider:openai"
+                        disabled={!isOpenAiConnected}
+                        className="bg-[#101217]"
+                      >
+                        💎 ChatGPT gpt-4o (유료 최상위{" "}
+                        {isOpenAiConnected ? "연결됨" : "키 미연결"})
+                      </option>
+                    </>
+                  )}
                 </select>
               </label>
 
@@ -961,13 +1106,34 @@ export function WorkspaceDashboard({
                           </span>
                           <span
                             className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                              task.projectType === "general"
-                                ? "bg-sky-500/15 text-sky-300"
-                                : "bg-emerald-500/15 text-emerald-300"
+                              task.projectType === "youtube"
+                                ? "bg-rose-500/15 text-rose-300"
+                                : task.projectType === "general"
+                                  ? "bg-sky-500/15 text-sky-300"
+                                  : "bg-emerald-500/15 text-emerald-300"
                             }`}
                           >
-                            {task.projectType === "general" ? "일반" : "앱"}
+                            {task.projectType === "youtube"
+                              ? "유튜브"
+                              : task.projectType === "general"
+                                ? "일반"
+                                : "앱"}
                           </span>
+                          {isCeo && (
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                isPaidModelId(task.leaderModel) ||
+                                isPaidModelId(task.workerModel)
+                                  ? "bg-amber-500/20 text-amber-200"
+                                  : "bg-white/8 text-zinc-400"
+                              }`}
+                            >
+                              {isPaidModelId(task.leaderModel) ||
+                              isPaidModelId(task.workerModel)
+                                ? "💎 유료"
+                                : "🆓 무료"}
+                            </span>
+                          )}
                         </div>
                         <span
                           className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${

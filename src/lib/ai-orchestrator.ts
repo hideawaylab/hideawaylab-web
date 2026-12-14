@@ -34,10 +34,13 @@ import {
 } from "./app-html";
 import {
   callExternalProvider,
+  isPaidModelId,
   isProviderConfigured,
+  resolveExternalModelSpec,
   resolveSeatProvider,
   supportsGeminiThinkingLevel,
   type AiProviderId,
+  type ExternalProviderImage,
   type GeminiThinkingLevel,
 } from "./ai-providers";
 import {
@@ -57,12 +60,16 @@ export const ALLOWED_LEADER_MODELS: readonly LeaderModelId[] = [
   "gemini-3.1-flash-lite",
   "gemini-4-argon",
   "gemini-4-neon",
+  "provider:openai",
+  "provider:openai-mini",
 ] as const;
 
 export const ALLOWED_WORKER_MODELS: readonly WorkerModelId[] = [
   "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
   "gemini-4-hydrogen",
+  "provider:openai",
+  "provider:openai-mini",
 ] as const;
 
 export const ALLOWED_MODES: readonly TaskMode[] = ["fast", "deep"] as const;
@@ -96,6 +103,7 @@ export const ALLOWED_APP_BUILDER_MODELS: readonly string[] = [
   "gemini-3.1-flash-lite",
   "provider:anthropic",
   "provider:openai",
+  "provider:openai-mini",
   "provider:openrouter",
 ] as const;
 
@@ -112,6 +120,29 @@ export function isGeminiConfigured(): boolean {
   return Boolean(process.env.GEMINI_API_KEY?.trim());
 }
 
+export function isAnyAiConfigured(): boolean {
+  return (
+    isGeminiConfigured() ||
+    isProviderConfigured("openai") ||
+    isProviderConfigured("anthropic") ||
+    isProviderConfigured("openrouter")
+  );
+}
+
+/**
+ * Determines whether a task runs in Paid Tier mode (CEO-only).
+ * Free-tier CEO tasks and ALL Guest tasks return false, strictly preventing
+ * any accidental paid OpenAI/Anthropic billing.
+ */
+export function isTaskPaidTier(
+  task: Pick<WorkspaceTaskRecord, "ownerType" | "leaderModel" | "workerModel">
+): boolean {
+  if (task.ownerType !== "ceo") {
+    return false;
+  }
+  return isPaidModelId(task.leaderModel) || isPaidModelId(task.workerModel);
+}
+
 function getClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
@@ -120,6 +151,10 @@ function getClient(): GoogleGenAI {
     );
   }
   return new GoogleGenAI({ apiKey });
+}
+
+function getOptionalGeminiClient(): GoogleGenAI | null {
+  return isGeminiConfigured() ? getClient() : null;
 }
 
 function isQuotaOrRateLimitError(error: unknown): boolean {
@@ -268,28 +303,87 @@ async function callGeminiWithFallback(
   throw lastError ?? new Error("Gemini API 호출에 실패했습니다.");
 }
 
+function extractPromptAndMedia(input: string | MultimodalBlock[]): {
+  promptText: string;
+  images: ExternalProviderImage[];
+  hasPdfDocument: boolean;
+} {
+  if (typeof input === "string") {
+    return { promptText: input, images: [], hasPdfDocument: false };
+  }
+  const textParts: string[] = [];
+  const images: ExternalProviderImage[] = [];
+  let hasPdfDocument = false;
+
+  for (const block of input) {
+    if (block.type === "text") {
+      textParts.push(block.text);
+    } else if (block.type === "image") {
+      images.push({ mimeType: block.mime_type, base64Data: block.data });
+    } else if (block.type === "document") {
+      hasPdfDocument = true;
+    }
+  }
+
+  return {
+    promptText: textParts.join("\n\n"),
+    images,
+    hasPdfDocument,
+  };
+}
+
+function buildJsonSchemaInstruction(
+  responseFormat?: SafeInteractionRequest["response_format"]
+): string {
+  if (!responseFormat?.schema) return "";
+  return [
+    "",
+    "[필수 출력 형식 — 순수 JSON 객체만 출력]",
+    "설명문이나 마크다운 코드펜스 없이 아래 JSON 스키마의 키 이름을 정확히 지켜 유효한 JSON 객체만 출력하세요:",
+    JSON.stringify(responseFormat.schema),
+  ].join("\n");
+}
+
 /**
  * Multi-provider text call helper: attempts the highest-priority configured provider
  * (Claude / ChatGPT / OpenRouter) and transparently falls back to Gemini if unavailable or failing.
+ * When `allowPaid === false`, strictly strips paid providers (`openai`, `anthropic`).
  */
 async function callSmartAgentAcrossProviders(params: {
-  ai: GoogleGenAI;
+  ai: GoogleGenAI | null;
   preferredProviders: AiProviderId[];
   geminiFallbackModel: string;
   thinkingLevel?: GeminiThinkingLevel;
   systemInstruction: string;
   prompt: string;
+  images?: ExternalProviderImage[];
+  modelOverride?: string;
+  jsonMode?: boolean;
+  timeoutMs?: number;
   maxOutputTokens?: number;
   taskId?: string;
+  allowPaid?: boolean;
 }): Promise<SafeInteractionResponse> {
-  const chosenProvider = resolveSeatProvider(params.preferredProviders);
+  const effectivePreferred =
+    params.allowPaid === false
+      ? params.preferredProviders.filter(
+          (p) => p !== "openai" && p !== "anthropic"
+        )
+      : params.preferredProviders;
+  const chosenProvider = resolveSeatProvider(
+    effectivePreferred.length > 0 ? effectivePreferred : ["gemini"]
+  );
 
   if (chosenProvider !== "gemini") {
     try {
       const ext = await callExternalProvider({
         provider: chosenProvider,
+        model: params.modelOverride,
         systemInstruction: params.systemInstruction,
         prompt: params.prompt,
+        images: params.images,
+        jsonMode: params.jsonMode,
+        timeoutMs: params.timeoutMs,
         maxOutputTokens: params.maxOutputTokens ?? 2048,
       });
       if (ext.outputText.trim().length > 0) {
@@ -300,6 +394,9 @@ async function callSmartAgentAcrossProviders(params: {
       }
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
+      if (!params.ai) {
+        throw err;
+      }
       if (params.taskId) {
         addAgentLog({
           taskId: params.taskId,
@@ -311,16 +408,117 @@ async function callSmartAgentAcrossProviders(params: {
     }
   }
 
+  const safeGeminiModel =
+    params.allowPaid === false && isPaidModelId(params.geminiFallbackModel)
+      ? "gemini-4-hydrogen"
+      : isPaidModelId(params.geminiFallbackModel) &&
+          params.geminiFallbackModel.startsWith("provider:")
+        ? "gemini-4-hydrogen"
+        : params.geminiFallbackModel;
+
+  const geminiClient = params.ai ?? getClient();
   return callGeminiWithFallback(
-    params.ai,
+    geminiClient,
     {
-      model: params.geminiFallbackModel,
+      model: safeGeminiModel,
       system_instruction: params.systemInstruction,
       input: params.prompt,
       max_output_tokens: params.maxOutputTokens ?? 2048,
       thinkingLevel: params.thinkingLevel ?? "high",
     },
     params.taskId
+  );
+}
+
+/**
+ * Unified AI execution gateway enforcing CEO vs Guest and Free vs Paid isolation:
+ * - Guest tasks & Free-tier CEO tasks can NEVER invoke paid models/providers.
+ * - Paid CEO tasks (`provider:openai` / `provider:openai-mini`) route directly to OpenAI ChatGPT
+ *   with structured JSON mode and Vision support, falling back to Gemini only on transient errors.
+ */
+async function callModelUnified(
+  ai: GoogleGenAI | null,
+  req: SafeInteractionRequest,
+  opts: {
+    taskId?: string;
+    ownerType: "ceo" | "guest";
+    allowPaid: boolean;
+    timeoutMs?: number;
+  }
+): Promise<SafeInteractionResponse> {
+  const canUsePaid = opts.ownerType === "ceo" && opts.allowPaid;
+  const effectiveModel =
+    !canUsePaid && isPaidModelId(req.model)
+      ? opts.ownerType === "guest"
+        ? "gemini-3.5-flash-lite"
+        : "gemini-4-hydrogen"
+      : req.model;
+
+  const extSpec = resolveExternalModelSpec(effectiveModel);
+  if (extSpec) {
+    const { promptText, images, hasPdfDocument } = extractPromptAndMedia(
+      req.input
+    );
+
+    // Raw binary PDFs are read natively by Gemini; fall back cleanly if a PDF is attached.
+    if (!hasPdfDocument || !ai) {
+      const schemaGuide = buildJsonSchemaInstruction(req.response_format);
+      const systemInstruction = schemaGuide
+        ? `${req.system_instruction}\n${schemaGuide}`
+        : req.system_instruction;
+
+      try {
+        const ext = await callExternalProvider({
+          provider: extSpec.provider,
+          model: extSpec.model,
+          systemInstruction,
+          prompt: promptText,
+          images: images.length > 0 ? images : undefined,
+          jsonMode: Boolean(req.response_format),
+          maxOutputTokens: req.max_output_tokens ?? 2800,
+          timeoutMs: opts.timeoutMs ?? 90_000,
+        });
+        if (ext.outputText.trim().length > 0) {
+          return {
+            outputText: ext.outputText,
+            usedModel: ext.modelUsed,
+          };
+        }
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        if (!ai) {
+          throw err;
+        }
+        if (opts.taskId) {
+          addAgentLog({
+            taskId: opts.taskId,
+            agentRole: "실무 도구",
+            stepTitle: `유료 외부 모델(${extSpec.provider}) 폴백 → Gemini`,
+            content: `\`${extSpec.model ?? extSpec.provider}\` 호출 중 오류(${reason.slice(0, 160)})가 발생해 \`gemini-4-hydrogen\`으로 자동 전환해 완료했습니다.`,
+          });
+        }
+      }
+    }
+
+    const geminiClient = ai ?? getClient();
+    return callGeminiWithFallback(
+      geminiClient,
+      {
+        ...req,
+        model: "gemini-4-hydrogen",
+      },
+      opts.taskId
+    );
+  }
+
+  const geminiClient = ai ?? getClient();
+  return callGeminiWithFallback(
+    geminiClient,
+    {
+      ...req,
+      model: effectiveModel,
+    },
+    opts.taskId
   );
 }
 
@@ -490,13 +688,18 @@ async function gatherToolContext(
 }
 
 async function runInitialDraft(
-  ai: GoogleGenAI,
+  ai: GoogleGenAI | null,
   task: WorkspaceTaskRecord,
   toolContextText: string,
   attachment?: UploadedAttachment | null
 ): Promise<{ draftReport: string; financeSummary: string; title: string }> {
   const isGeneral = task.projectType === "general";
   const isYoutube = task.projectType === "youtube";
+  const callOpts = {
+    taskId: task.id,
+    ownerType: task.ownerType,
+    allowPaid: isTaskPaidTier(task),
+  };
   const financeGuide = isGeneral
     ? GENERAL_PROJECT_FINANCE_GUIDE
     : ZERO_COST_PILOT_FINANCE_GUIDE;
@@ -517,7 +720,7 @@ async function runInitialDraft(
     .join("\n");
 
   if (task.mode === "deep") {
-    const pmBreak = await callGeminiWithFallback(
+    const pmBreak = await callModelUnified(
       ai,
       {
         model: task.leaderModel,
@@ -550,7 +753,7 @@ async function runInitialDraft(
         },
         max_output_tokens: 2048,
       },
-      task.id
+      callOpts
     );
 
     const pmData = parseJsonSafe<DeepPmBreakdown>(pmBreak.outputText) ?? {
@@ -573,7 +776,7 @@ async function runInitialDraft(
 
     await sleep(STEP_DELAY_MS);
 
-    const researchStep = await callGeminiWithFallback(
+    const researchStep = await callModelUnified(
       ai,
       {
         model: task.workerModel,
@@ -586,7 +789,7 @@ async function runInitialDraft(
         ),
         max_output_tokens: 2048,
       },
-      task.id
+      callOpts
     );
     const researchText =
       researchStep.outputText || "기획 산출물을 생성하지 못했습니다.";
@@ -599,7 +802,7 @@ async function runInitialDraft(
 
     await sleep(STEP_DELAY_MS);
 
-    const engineeringStep = await callGeminiWithFallback(
+    const engineeringStep = await callModelUnified(
       ai,
       {
         model: task.workerModel,
@@ -612,7 +815,7 @@ async function runInitialDraft(
         ),
         max_output_tokens: 2048,
       },
-      task.id
+      callOpts
     );
     const engineeringText =
       engineeringStep.outputText || "실행 설계안을 생성하지 못했습니다.";
@@ -627,7 +830,7 @@ async function runInitialDraft(
 
     await sleep(STEP_DELAY_MS);
 
-    const growthStep = await callGeminiWithFallback(
+    const growthStep = await callModelUnified(
       ai,
       {
         model: task.workerModel,
@@ -637,7 +840,7 @@ async function runInitialDraft(
         input: `${directiveHeader}\n\nPM 지시사항: ${pmData.growthBrief}\n\n[기획 AI 산출물]\n${researchText}`,
         max_output_tokens: 2048,
       },
-      task.id
+      callOpts
     );
     const growthText =
       growthStep.outputText || "커뮤니케이션 전략을 생성하지 못했습니다.";
@@ -652,7 +855,7 @@ async function runInitialDraft(
 
     await sleep(STEP_DELAY_MS);
 
-    const financeStep = await callGeminiWithFallback(
+    const financeStep = await callModelUnified(
       ai,
       {
         model: task.workerModel,
@@ -669,7 +872,7 @@ async function runInitialDraft(
         ),
         max_output_tokens: 2200,
       },
-      task.id
+      callOpts
     );
     const financeText =
       financeStep.outputText || "재무 분석을 생성하지 못했습니다.";
@@ -683,7 +886,7 @@ async function runInitialDraft(
 
     await sleep(STEP_DELAY_MS);
 
-    const pmDraft = await callGeminiWithFallback(
+    const pmDraft = await callModelUnified(
       ai,
       {
         model: task.leaderModel,
@@ -699,7 +902,7 @@ async function runInitialDraft(
         ].join("\n"),
         max_output_tokens: 2800,
       },
-      task.id
+      callOpts
     );
 
     const draftReport =
@@ -715,7 +918,7 @@ async function runInitialDraft(
   }
 
   // FAST MODE
-  const workersStep = await callGeminiWithFallback(
+  const workersStep = await callModelUnified(
     ai,
     {
       model: task.workerModel,
@@ -769,7 +972,7 @@ async function runInitialDraft(
       },
       max_output_tokens: 4096,
     },
-    task.id
+    callOpts
   );
 
   const parsedWorkers = parseJsonSafe<FastWorkersResult>(workersStep.outputText);
@@ -823,7 +1026,7 @@ async function runInitialDraft(
 
   await sleep(STEP_DELAY_MS);
 
-  const pmStep = await callGeminiWithFallback(
+  const pmStep = await callModelUnified(
     ai,
     {
       model: task.leaderModel,
@@ -839,7 +1042,7 @@ async function runInitialDraft(
       ].join("\n"),
       max_output_tokens: 2800,
     },
-    task.id
+    callOpts
   );
 
   const draftReport =
@@ -856,7 +1059,7 @@ async function runInitialDraft(
 }
 
 async function runReviewerCheck(
-  ai: GoogleGenAI,
+  ai: GoogleGenAI | null,
   task: WorkspaceTaskRecord,
   currentReport: string,
   financeSummary: string,
@@ -864,7 +1067,7 @@ async function runReviewerCheck(
 ): Promise<{ review: ReviewerResult; usedModel: string }> {
   const isGeneral = task.projectType === "general";
 
-  const reviewStep = await callGeminiWithFallback(
+  const reviewStep = await callModelUnified(
     ai,
     {
       model: task.leaderModel,
@@ -911,7 +1114,11 @@ async function runReviewerCheck(
       },
       max_output_tokens: 2048,
     },
-    task.id
+    {
+      taskId: task.id,
+      ownerType: task.ownerType,
+      allowPaid: isTaskPaidTier(task),
+    }
   );
 
   const parsed = parseJsonSafe<ReviewerResult>(reviewStep.outputText);
@@ -976,7 +1183,7 @@ function formatReviewerLog(review: ReviewerResult): string {
 }
 
 async function runTeamDebateAndRevise(
-  ai: GoogleGenAI,
+  ai: GoogleGenAI | null,
   task: WorkspaceTaskRecord,
   currentReport: string,
   financeSummary: string,
@@ -985,8 +1192,13 @@ async function runTeamDebateAndRevise(
   roundLabel: string
 ): Promise<{ revisedReport: string; updatedFinance: string }> {
   const isGeneral = task.projectType === "general";
+  const callOpts = {
+    taskId: task.id,
+    ownerType: task.ownerType,
+    allowPaid: isTaskPaidTier(task),
+  };
 
-  const debateStep = await callGeminiWithFallback(
+  const debateStep = await callModelUnified(
     ai,
     {
       model: task.workerModel,
@@ -1022,7 +1234,7 @@ async function runTeamDebateAndRevise(
       },
       max_output_tokens: 3072,
     },
-    task.id
+    callOpts
   );
 
   const debateData = parseJsonSafe<DebateResult>(debateStep.outputText);
@@ -1043,7 +1255,7 @@ async function runTeamDebateAndRevise(
 
   await sleep(STEP_DELAY_MS);
 
-  const pmRevise = await callGeminiWithFallback(
+  const pmRevise = await callModelUnified(
     ai,
     {
       model: task.leaderModel,
@@ -1058,7 +1270,7 @@ async function runTeamDebateAndRevise(
       ].join("\n"),
       max_output_tokens: 3072,
     },
-    task.id
+    callOpts
   );
 
   const revisedReport = pmRevise.outputText || currentReport;
@@ -1074,13 +1286,13 @@ async function runTeamDebateAndRevise(
 }
 
 async function conveneEmergencyMeeting(
-  ai: GoogleGenAI,
+  ai: GoogleGenAI | null,
   task: WorkspaceTaskRecord,
   currentReport: string,
   financeSummary: string,
   lastReview: ReviewerResult
 ): Promise<string> {
-  const meetingStep = await callGeminiWithFallback(
+  const meetingStep = await callModelUnified(
     ai,
     {
       model: task.leaderModel,
@@ -1103,7 +1315,11 @@ async function conveneEmergencyMeeting(
       ].join("\n"),
       max_output_tokens: 2048,
     },
-    task.id
+    {
+      taskId: task.id,
+      ownerType: task.ownerType,
+      allowPaid: isTaskPaidTier(task),
+    }
   );
 
   return (
@@ -1120,11 +1336,12 @@ async function conveneEmergencyMeeting(
  * then lets Chief PM AI merge verified improvements into the report before final Quality Review.
  */
 async function runPeerCrossCheckStage(
-  ai: GoogleGenAI,
+  ai: GoogleGenAI | null,
   task: WorkspaceTaskRecord,
   draftReport: string,
   financeSummary: string
 ): Promise<string> {
+  const allowPaid = isTaskPaidTier(task);
   const strategySeatPrompt = [
     `[프로젝트] ${task.id} · ${task.title} (${task.projectType})`,
     `[대표자 원본 지시]\n${task.directive}`,
@@ -1140,28 +1357,41 @@ async function runPeerCrossCheckStage(
     "\n위 초안의 기술 구현 리스크, 엣지 케이스, 실행 불가/모호한 설계, 데이터 저장·보존·품질 관점의 결함을 5줄 이내로 날카롭게 감사하고 구체적 수정안을 제시하세요.",
   ].join("\n");
 
+  // In Paid ChatGPT mode, Strategy uses ChatGPT (gpt-4o) while Tech uses Claude -> Gemini High
+  // so genuine cross-vendor debate (ChatGPT <-> Gemini) happens!
+  // In Free mode (allowPaid === false), paid providers are strictly blocked (0원).
   const [strategyAudit, techAudit] = await Promise.all([
     callSmartAgentAcrossProviders({
       ai,
-      preferredProviders: ["openai", "openrouter", "gemini"],
-      geminiFallbackModel: task.leaderModel,
+      preferredProviders: allowPaid
+        ? ["openai", "openrouter", "gemini"]
+        : ["openrouter", "gemini"],
+      geminiFallbackModel: isPaidModelId(task.leaderModel)
+        ? "gemini-4-hydrogen"
+        : task.leaderModel,
       thinkingLevel: "high",
       systemInstruction:
         "당신은 하이드어웨이 랩의 독립 전략·기획 크로스체크 감사관입니다. 다른 AI가 작성한 초안을 비판적으로 교차 검증해 논리적 허점과 실행 누락을 찾아 한국어 존댓말 글머리표로 간결히 지적하세요.",
       prompt: strategySeatPrompt,
       maxOutputTokens: 900,
       taskId: task.id,
+      allowPaid,
     }),
     callSmartAgentAcrossProviders({
       ai,
-      preferredProviders: ["anthropic", "openrouter", "gemini"],
-      geminiFallbackModel: task.leaderModel,
+      preferredProviders: allowPaid
+        ? ["anthropic", "gemini", "openrouter"]
+        : ["openrouter", "gemini"],
+      geminiFallbackModel: isPaidModelId(task.leaderModel)
+        ? "gemini-4-hydrogen"
+        : task.leaderModel,
       thinkingLevel: "high",
       systemInstruction:
         "당신은 하이드어웨이 랩의 독립 수석 아키텍트·기술 크로스체크 감사관입니다. 다른 AI가 작성한 초안의 구현 가능성·버그 위험·구조적 결함을 냉정하게 찾아 한국어 존댓말 글머리표로 구체적 개선안을 제시하세요.",
       prompt: techSeatPrompt,
       maxOutputTokens: 900,
       taskId: task.id,
+      allowPaid,
     }),
   ]);
 
@@ -1180,7 +1410,7 @@ async function runPeerCrossCheckStage(
 
   await sleep(STEP_DELAY_MS);
 
-  const merged = await callGeminiWithFallback(
+  const merged = await callModelUnified(
     ai,
     {
       model: task.leaderModel,
@@ -1198,7 +1428,11 @@ async function runPeerCrossCheckStage(
       ].join("\n"),
       max_output_tokens: 3400,
     },
-    task.id
+    {
+      taskId: task.id,
+      ownerType: task.ownerType,
+      allowPaid,
+    }
   );
 
   const refinedReport = merged.outputText || draftReport;
@@ -1223,7 +1457,7 @@ export async function runTaskOrchestration(
   }
 
   try {
-    const ai = getClient();
+    const ai = getOptionalGeminiClient();
     const toolContextText = await gatherToolContext(task, tools);
     const initial = await runInitialDraft(
       ai,
@@ -1359,7 +1593,7 @@ export async function runGuidedDebateRound(
   });
 
   try {
-    const ai = getClient();
+    const ai = getOptionalGeminiClient();
     const nextRound = task.reviewRounds + 1;
     const currentReport = task.finalReport ?? task.directive;
     const currentFinance = task.financeSummary ?? "(기존 재무 분석 없음)";
@@ -1462,8 +1696,8 @@ export async function reviseTaskWithFeedback(
   });
 
   try {
-    const ai = getClient();
-    const res = await callGeminiWithFallback(
+    const ai = getOptionalGeminiClient();
+    const res = await callModelUnified(
       ai,
       {
         model: task.leaderModel,
@@ -1482,7 +1716,11 @@ export async function reviseTaskWithFeedback(
         ].join("\n"),
         max_output_tokens: 3072,
       },
-      task.id
+      {
+        taskId: task.id,
+        ownerType: task.ownerType,
+        allowPaid: isTaskPaidTier(task),
+      }
     );
 
     const revisedReport =
@@ -1641,7 +1879,11 @@ export async function sendProjectFollowUp(params: {
     "major"
   );
 
-  const ai = getClient();
+  const ai = getOptionalGeminiClient();
+  const allowPaidForChat =
+    task.ownerType === "ceo" && isPaidModelId(requestedModel);
+  const safeChatModel =
+    task.ownerType === "guest" ? "gemini-3.5-flash-lite" : requestedModel;
   const baseProjectContext = [
     `[프로젝트 정보] ${task.id} · ${task.title} (${task.category})`,
     `[원본 지시]\n${task.directive}`,
@@ -1693,13 +1935,18 @@ export async function sendProjectFollowUp(params: {
     const runCouncilMember = async (
       role: AgentRoleName
     ): Promise<TeamMeetingNote> => {
-      const geminiModelForRole =
+      const rawGeminiForRole =
         role === "개발 AI" || role === "품질 리뷰어 AI"
           ? task.leaderModel
           : task.workerModel;
+      const geminiModelForRole = rawGeminiForRole.startsWith("provider:")
+        ? "gemini-4-hydrogen"
+        : rawGeminiForRole;
       const memberRes = await callSmartAgentAcrossProviders({
         ai,
-        preferredProviders: roleProviderPreferences[role] ?? ["gemini"],
+        preferredProviders: allowPaidForChat
+          ? roleProviderPreferences[role] ?? ["openai", "gemini"]
+          : ["openrouter", "gemini"],
         geminiFallbackModel: geminiModelForRole,
         thinkingLevel: "high",
         systemInstruction: [
@@ -1715,6 +1962,7 @@ export async function sendProjectFollowUp(params: {
         ].join("\n"),
         maxOutputTokens: 750,
         taskId: task.id,
+        allowPaid: allowPaidForChat,
       });
 
       return {
@@ -1743,8 +1991,12 @@ export async function sendProjectFollowUp(params: {
         .join("\n\n");
       const crossCheckRes = await callSmartAgentAcrossProviders({
         ai,
-        preferredProviders: ["anthropic", "openai", "openrouter", "gemini"],
-        geminiFallbackModel: task.leaderModel,
+        preferredProviders: allowPaidForChat
+          ? ["anthropic", "openai", "openrouter", "gemini"]
+          : ["openrouter", "gemini"],
+        geminiFallbackModel: task.leaderModel.startsWith("provider:")
+          ? "gemini-4-hydrogen"
+          : task.leaderModel,
         thinkingLevel: "high",
         systemInstruction: [
           "당신은 하이드어웨이 랩의 품질 리뷰어 AI (크로스체크 감사관)입니다.",
@@ -1756,6 +2008,7 @@ export async function sendProjectFollowUp(params: {
         ].join("\n"),
         maxOutputTokens: 700,
         taskId: task.id,
+        allowPaid: allowPaidForChat,
       });
 
       teamNotes.push({
@@ -1786,10 +2039,10 @@ export async function sendProjectFollowUp(params: {
           .join("\n\n")}`
       : "";
 
-  const res = await callGeminiWithFallback(
+  const res = await callModelUnified(
     ai,
     {
-      model: requestedModel,
+      model: safeChatModel,
       system_instruction: [
         personaGuide[params.targetAgent] ?? personaGuide["총괄 PM AI"],
         task.projectType === "youtube"
@@ -1859,7 +2112,11 @@ export async function sendProjectFollowUp(params: {
       },
       max_output_tokens: 3072,
     },
-    task.id
+    {
+      taskId: task.id,
+      ownerType: task.ownerType,
+      allowPaid: allowPaidForChat,
+    }
   );
 
   const parsed = parseJsonSafe<FollowUpStructuredResponse>(res.outputText);
@@ -2000,41 +2257,49 @@ export async function generateOrRefinePilotApp(params: {
       latestApp ? "major" : "major"
     );
 
-  // Smart Developer AI selection:
-  // For CEO projects, default to Anthropic Claude (if configured) else Gemini 4 Hydrogen (high reasoning),
-  // rather than lightweight Flash-Lite. Guests remain on Flash-Lite via API override.
+  // Smart Developer AI selection with strict CEO vs Guest & Free vs Paid separation:
+  // - Guest projects are ALWAYS locked to free `gemini-3.5-flash-lite`.
+  // - CEO projects honor explicit modelOverride (Free Gemini or Paid ChatGPT/Claude),
+  //   defaulting to Paid ChatGPT if the project itself was created in Paid ChatGPT mode,
+  //   else Claude (if configured) -> Gemini 4 Hydrogen (free high reasoning).
   const requestedModel =
-    params.modelOverride ||
-    (task.ownerType === "ceo"
-      ? isProviderConfigured("anthropic")
-        ? "provider:anthropic"
-        : "gemini-4-hydrogen"
-      : task.workerModel);
-  const ai = getClient();
+    task.ownerType === "guest"
+      ? "gemini-3.5-flash-lite"
+      : params.modelOverride ||
+        (isTaskPaidTier(task) && isProviderConfigured("openai")
+          ? "provider:openai"
+          : isProviderConfigured("anthropic")
+            ? "provider:anthropic"
+            : "gemini-4-hydrogen");
+  const allowPaidForCoding =
+    task.ownerType === "ceo" && isPaidModelId(requestedModel);
+  const ai = getOptionalGeminiClient();
 
   const callCodingModel = async (
     sysPrompt: string,
     userPrompt: string,
     jsonMode = false
   ): Promise<SafeInteractionResponse> => {
-    if (requestedModel.startsWith("provider:")) {
-      const extProvider = requestedModel.replace(
-        "provider:",
-        ""
-      ) as Exclude<AiProviderId, "gemini">;
+    const extSpec = resolveExternalModelSpec(requestedModel);
+    if (extSpec) {
       return callSmartAgentAcrossProviders({
         ai,
-        preferredProviders: [extProvider, "gemini"],
+        preferredProviders: [extSpec.provider, "gemini"],
+        modelOverride: extSpec.model,
         geminiFallbackModel: "gemini-4-hydrogen",
         thinkingLevel: "high",
         systemInstruction: sysPrompt,
         prompt: userPrompt,
+        jsonMode,
+        timeoutMs: 120_000,
         maxOutputTokens: 16384,
         taskId: task.id,
+        allowPaid: allowPaidForCoding,
       });
     }
+    const geminiClient = ai ?? getClient();
     return callGeminiWithFallback(
-      ai,
+      geminiClient,
       {
         model: requestedModel,
         thinkingLevel: "high",

@@ -43,7 +43,7 @@ import { MarkdownRenderer } from "./MarkdownRenderer";
 import { YoutubeStudioPanel } from "./YoutubeStudioPanel";
 import { SandboxedAppFrame } from "@/components/apps/SandboxedAppFrame";
 import { stripSandboxedShim } from "@/lib/app-html";
-import type { ProviderStatusInfo } from "@/lib/ai-providers";
+import { isPaidModelId, type ProviderStatusInfo } from "@/lib/ai-providers";
 import type { YoutubeRenderEnvironment } from "@/lib/youtube-studio";
 import type {
   AgentRoleName,
@@ -107,15 +107,19 @@ export function ProjectDetailWorkspace({
   const isGuest = mode === "guest";
   const isAuthenticated = isCeo || isGuest;
 
-  const isClaudeConnected = providerStatuses.some(
-    (p) => p.id === "anthropic" && p.configured
-  );
-  const isOpenAiConnected = providerStatuses.some(
-    (p) => p.id === "openai" && p.configured
-  );
-  const isOpenRouterConnected = providerStatuses.some(
-    (p) => p.id === "openrouter" && p.configured
-  );
+  const isClaudeConnected =
+    isCeo &&
+    providerStatuses.some((p) => p.id === "anthropic" && p.configured);
+  const isOpenAiConnected =
+    isCeo && providerStatuses.some((p) => p.id === "openai" && p.configured);
+  const isOpenRouterConnected =
+    isCeo &&
+    providerStatuses.some((p) => p.id === "openrouter" && p.configured);
+  const hasAnyAiKey = hasGeminiApiKey || isOpenAiConnected;
+  const isTaskPaidTier =
+    isCeo &&
+    (isPaidModelId(initialTask.leaderModel) ||
+      isPaidModelId(initialTask.workerModel));
 
   const [task, setTask] = useState<WorkspaceTaskRecord>(initialTask);
   const [messages, setMessages] =
@@ -132,19 +136,27 @@ export function ProjectDetailWorkspace({
   // Follow-up chat state
   const [chatInput, setChatInput] = useState("");
   const [chatAgent, setChatAgent] = useState<AgentRoleName>("총괄 PM AI");
-  const [chatModel, setChatModel] = useState<string>("gemini-3.5-flash-lite");
+  const [chatModel, setChatModel] = useState<string>(
+    isGuest
+      ? "gemini-3.5-flash-lite"
+      : isTaskPaidTier && isOpenAiConnected
+        ? "provider:openai"
+        : "gemini-4-hydrogen"
+  );
   const [chatTeamDiscussion, setChatTeamDiscussion] = useState(false);
   const [isSendingChat, setIsSendingChat] = useState(false);
   const [busyProposalId, setBusyProposalId] = useState<number | null>(null);
 
-  // App Builder state — default CEO coding to Claude (if connected) else Gemini 4 Hydrogen (High reasoning)
+  // App Builder state — CEO chooses Free (Gemini High) vs Paid (ChatGPT / Claude); Guest locked to Flash-Lite
   const [appPrompt, setAppPrompt] = useState("");
   const [appModel, setAppModel] = useState<string>(
     isGuest
       ? "gemini-3.5-flash-lite"
-      : isClaudeConnected
-        ? "provider:anthropic"
-        : "gemini-4-hydrogen"
+      : isTaskPaidTier && isOpenAiConnected
+        ? "provider:openai"
+        : isClaudeConnected
+          ? "provider:anthropic"
+          : "gemini-4-hydrogen"
   );
   const [isGeneratingApp, setIsGeneratingApp] = useState(false);
   const [appViewport, setAppViewport] = useState<"desktop" | "mobile">(
@@ -740,6 +752,21 @@ export function ProjectDetailWorkspace({
                 <span className="rounded-md bg-white/6 px-2 py-0.5 text-[11px] text-zinc-300">
                   {task.category}
                 </span>
+                {isCeo && (
+                  <span
+                    className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                      isPaidModelId(task.leaderModel) ||
+                      isPaidModelId(task.workerModel)
+                        ? "border-amber-400/35 bg-amber-500/15 text-amber-200"
+                        : "border-white/12 bg-white/5 text-zinc-300"
+                    }`}
+                  >
+                    {isPaidModelId(task.leaderModel) ||
+                    isPaidModelId(task.workerModel)
+                      ? "💎 유료 ChatGPT 버전"
+                      : "🆓 무료 Gemini 버전"}
+                  </span>
+                )}
                 {task.reviewScore !== null && (
                   <span
                     className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${
@@ -1411,53 +1438,116 @@ export function ProjectDetailWorkspace({
                     </select>
                   </label>
 
+                  {isCeo && (
+                    <div className="inline-flex rounded-lg border border-white/12 bg-[#0b0d11] p-0.5">
+                      <button
+                        type="button"
+                        disabled={isSendingChat}
+                        onClick={() => setChatModel("gemini-4-hydrogen")}
+                        className={`rounded-md px-2.5 py-1 font-medium transition ${
+                          !isPaidModelId(chatModel)
+                            ? "bg-emerald-500/25 text-emerald-100"
+                            : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        🆓 무료
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSendingChat || !isOpenAiConnected}
+                        onClick={() => setChatModel("provider:openai")}
+                        title={
+                          isOpenAiConnected
+                            ? "유료 ChatGPT(gpt-4o)로 답변"
+                            : "서버 .env.local에 OPENAI_API_KEY 설정 필요"
+                        }
+                        className={`rounded-md px-2.5 py-1 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                          isPaidModelId(chatModel)
+                            ? "bg-amber-400/25 text-amber-100"
+                            : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        💎 유료 ChatGPT
+                      </button>
+                    </div>
+                  )}
+
                   <label className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#101217] px-2.5 py-1.5 text-zinc-400">
                     <span>모델</span>
                     <select
                       value={chatModel}
-                      disabled={isSendingChat}
+                      disabled={isSendingChat || isGuest}
                       onChange={(e) => setChatModel(e.target.value)}
-                      className="bg-transparent font-medium text-zinc-100 focus:outline-none"
+                      className="bg-transparent font-medium text-zinc-100 focus:outline-none disabled:opacity-60"
                     >
-                      <option
-                        value="gemini-3.5-flash-lite"
-                        className="bg-[#101217]"
-                      >
-                        Flash-Lite (무료 · 가장 안정적)
-                      </option>
-                      <option
-                        value="gemini-3.1-flash-lite"
-                        className="bg-[#101217]"
-                      >
-                        3.1 Flash-Lite (무료 · 경량)
-                      </option>
-                      <option
-                        value="gemini-4-hydrogen"
-                        className="bg-[#101217]"
-                      >
-                        Hydrogen (고성능 · 429 자동 폴백)
-                      </option>
+                      {isGuest ? (
+                        <option
+                          value="gemini-3.5-flash-lite"
+                          className="bg-[#101217]"
+                        >
+                          Flash-Lite (게스트 무료 전용)
+                        </option>
+                      ) : (
+                        <>
+                          <option
+                            value="gemini-4-hydrogen"
+                            className="bg-[#101217]"
+                          >
+                            🆓 Hydrogen High (무료 최상위 · 429 폴백)
+                          </option>
+                          <option
+                            value="gemini-3.5-flash-lite"
+                            className="bg-[#101217]"
+                          >
+                            🆓 Flash-Lite (무료 · 가장 안정적)
+                          </option>
+                          <option
+                            value="gemini-3.1-flash-lite"
+                            className="bg-[#101217]"
+                          >
+                            🆓 3.1 Flash-Lite (무료 · 경량)
+                          </option>
+                          <option
+                            value="provider:openai"
+                            disabled={!isOpenAiConnected}
+                            className="bg-[#101217]"
+                          >
+                            💎 ChatGPT gpt-4o (유료{" "}
+                            {isOpenAiConnected ? "연결됨" : "키 미연결"})
+                          </option>
+                          <option
+                            value="provider:openai-mini"
+                            disabled={!isOpenAiConnected}
+                            className="bg-[#101217]"
+                          >
+                            💎 ChatGPT gpt-4o-mini (유료 가성비{" "}
+                            {isOpenAiConnected ? "연결됨" : "키 미연결"})
+                          </option>
+                        </>
+                      )}
                     </select>
                   </label>
 
-                  <button
-                    type="button"
-                    disabled={isSendingChat}
-                    onClick={() => setChatTeamDiscussion((v) => !v)}
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-medium transition disabled:opacity-50 ${
-                      chatTeamDiscussion
-                        ? "border-indigo-400/50 bg-indigo-500/20 text-indigo-100"
-                        : "border-white/10 bg-[#101217] text-zinc-400 hover:border-white/20 hover:text-zinc-200"
-                    }`}
-                    title="켜면 기획·개발·재무·마케팅 AI 팀원들이 먼저 각자 의견을 낸 뒤 총괄 담당 AI가 종합해서 답변합니다."
-                  >
-                    <Users className="h-3.5 w-3.5" />
-                    <span>
-                      {chatTeamDiscussion
-                        ? "AI 팀 회의 후 답변 ON"
-                        : "AI 팀 회의 후 답변 OFF (단독 빠른 답변)"}
-                    </span>
-                  </button>
+                  {isCeo && (
+                    <button
+                      type="button"
+                      disabled={isSendingChat}
+                      onClick={() => setChatTeamDiscussion((v) => !v)}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-medium transition disabled:opacity-50 ${
+                        chatTeamDiscussion
+                          ? "border-indigo-400/50 bg-indigo-500/20 text-indigo-100"
+                          : "border-white/10 bg-[#101217] text-zinc-400 hover:border-white/20 hover:text-zinc-200"
+                      }`}
+                      title="켜면 기획·개발·재무·마케팅 AI 팀원들이 먼저 각자 의견을 낸 뒤 총괄 담당 AI가 종합해서 답변합니다."
+                    >
+                      <Users className="h-3.5 w-3.5" />
+                      <span>
+                        {chatTeamDiscussion
+                          ? "AI 팀 회의 후 답변 ON"
+                          : "AI 팀 회의 후 답변 OFF (단독 빠른 답변)"}
+                      </span>
+                    </button>
+                  )}
                 </div>
 
                 {chatTeamDiscussion && (
@@ -1544,55 +1634,118 @@ export function ProjectDetailWorkspace({
                       <span>기존 기능·이력 자동 보존 강제 ON</span>
                     </span>
                   </div>
-                  <label className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-black/40 px-2.5 py-1 text-xs text-zinc-400">
-                    <span>개발 AI 모델</span>
-                    <select
-                      value={appModel}
-                      disabled={isGeneratingApp || isGuest}
-                      onChange={(e) => setAppModel(e.target.value)}
-                      className="bg-transparent font-medium text-zinc-100 focus:outline-none disabled:opacity-60"
-                    >
-                      <option
-                        value="gemini-4-hydrogen"
-                        className="bg-[#101217]"
+                  <div className="flex flex-wrap items-center gap-2">
+                    {isCeo && (
+                      <div className="inline-flex rounded-lg border border-white/12 bg-black/55 p-0.5 text-xs">
+                        <button
+                          type="button"
+                          disabled={isGeneratingApp}
+                          onClick={() => setAppModel("gemini-4-hydrogen")}
+                          className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                            !isPaidModelId(appModel)
+                              ? "bg-emerald-500/25 text-emerald-100"
+                              : "text-zinc-400 hover:text-zinc-200"
+                          }`}
+                        >
+                          🆓 무료 (Gemini)
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isGeneratingApp || !isOpenAiConnected}
+                          onClick={() => setAppModel("provider:openai")}
+                          title={
+                            isOpenAiConnected
+                              ? "유료 ChatGPT(gpt-4o)로 레이어드 앱 코드 생성"
+                              : "서버 .env.local에 OPENAI_API_KEY 설정 필요"
+                          }
+                          className={`rounded-md px-2.5 py-1 font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                            isPaidModelId(appModel)
+                              ? "bg-amber-400/25 text-amber-100"
+                              : "text-zinc-400 hover:text-zinc-200"
+                          }`}
+                        >
+                          💎 유료 (ChatGPT)
+                        </button>
+                      </div>
+                    )}
+                    <label className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-black/40 px-2.5 py-1 text-xs text-zinc-400">
+                      <span>개발 AI 모델</span>
+                      <select
+                        value={appModel}
+                        disabled={isGeneratingApp || isGuest}
+                        onChange={(e) => setAppModel(e.target.value)}
+                        className="bg-transparent font-medium text-zinc-100 focus:outline-none disabled:opacity-60"
                       >
-                        Gemini 4 Hydrogen High (무료 최상위 · 429 폴백)
-                      </option>
-                      <option
-                        value="provider:anthropic"
-                        disabled={!isClaudeConnected}
-                        className="bg-[#101217]"
-                      >
-                        Claude 코딩 전담 ({isClaudeConnected ? "연결됨 · 추천" : "API 키 미연결"})
-                      </option>
-                      <option
-                        value="provider:openai"
-                        disabled={!isOpenAiConnected}
-                        className="bg-[#101217]"
-                      >
-                        ChatGPT OpenAI ({isOpenAiConnected ? "연결됨" : "API 키 미연결"})
-                      </option>
-                      <option
-                        value="provider:openrouter"
-                        disabled={!isOpenRouterConnected}
-                        className="bg-[#101217]"
-                      >
-                        OpenRouter ({isOpenRouterConnected ? "연결됨" : "API 키 미연결"})
-                      </option>
-                      <option
-                        value="gemini-4-neon"
-                        className="bg-[#101217]"
-                      >
-                        Gemini 4 Neon High (유료 Paid 전용)
-                      </option>
-                      <option
-                        value="gemini-3.5-flash-lite"
-                        className="bg-[#101217]"
-                      >
-                        Flash-Lite (초고속 무료)
-                      </option>
-                    </select>
-                  </label>
+                        {isGuest ? (
+                          <option
+                            value="gemini-3.5-flash-lite"
+                            className="bg-[#101217]"
+                          >
+                            Flash-Lite (게스트 무료 전용)
+                          </option>
+                        ) : (
+                          <>
+                            <option
+                              value="gemini-4-hydrogen"
+                              className="bg-[#101217]"
+                            >
+                              🆓 Gemini 4 Hydrogen High (무료 최상위 · 429 폴백)
+                            </option>
+                            <option
+                              value="provider:openai"
+                              disabled={!isOpenAiConnected}
+                              className="bg-[#101217]"
+                            >
+                              💎 ChatGPT gpt-4o (유료{" "}
+                              {isOpenAiConnected ? "연결됨" : "API 키 미연결"})
+                            </option>
+                            <option
+                              value="provider:openai-mini"
+                              disabled={!isOpenAiConnected}
+                              className="bg-[#101217]"
+                            >
+                              💎 ChatGPT gpt-4o-mini (유료 가성비{" "}
+                              {isOpenAiConnected ? "연결됨" : "API 키 미연결"})
+                            </option>
+                            <option
+                              value="provider:anthropic"
+                              disabled={!isClaudeConnected}
+                              className="bg-[#101217]"
+                            >
+                              💎 Claude 코딩 전담 (
+                              {isClaudeConnected
+                                ? "연결됨 · 추천"
+                                : "API 키 미연결"}
+                              )
+                            </option>
+                            <option
+                              value="provider:openrouter"
+                              disabled={!isOpenRouterConnected}
+                              className="bg-[#101217]"
+                            >
+                              OpenRouter (
+                              {isOpenRouterConnected
+                                ? "연결됨"
+                                : "API 키 미연결"}
+                              )
+                            </option>
+                            <option
+                              value="gemini-4-neon"
+                              className="bg-[#101217]"
+                            >
+                              💎 Gemini 4 Neon High (유료 Paid 전용)
+                            </option>
+                            <option
+                              value="gemini-3.5-flash-lite"
+                              className="bg-[#101217]"
+                            >
+                              🆓 Flash-Lite (초고속 무료)
+                            </option>
+                          </>
+                        )}
+                      </select>
+                    </label>
+                  </div>
                 </div>
 
                 <div className="flex flex-col gap-2 sm:flex-row">
@@ -1610,7 +1763,7 @@ export function ProjectDetailWorkspace({
                   />
                   <button
                     type="submit"
-                    disabled={isGeneratingApp || !hasGeminiApiKey}
+                    disabled={isGeneratingApp || !hasAnyAiKey}
                     className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-500 px-5 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
                   >
                     {isGeneratingApp ? (
@@ -1635,7 +1788,7 @@ export function ProjectDetailWorkspace({
                   {apps.length > 0 && (
                     <button
                       type="button"
-                      disabled={isGeneratingApp || !hasGeminiApiKey}
+                      disabled={isGeneratingApp || !hasAnyAiKey}
                       onClick={() => void handleGenerateApp(undefined, { fresh: true })}
                       className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-white/8 px-3.5 py-2.5 text-xs font-medium text-zinc-200 transition hover:bg-white/15 disabled:opacity-50"
                       title="기획서 기반으로 최신 레이어드 모듈 아키텍처로 처음부터 새로 생성"
