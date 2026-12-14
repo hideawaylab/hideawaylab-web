@@ -44,6 +44,10 @@ export interface ExternalProviderResponse {
 const PAID_MODEL_IDS = new Set([
   "provider:openai",
   "provider:openai-mini",
+  "provider:openai-astra",
+  "provider:openai-sol",
+  "provider:openai-terra",
+  "provider:openai-luna",
   "provider:anthropic",
   "gemini-4-neon",
   "gemini-4-argon",
@@ -59,23 +63,39 @@ export function isPaidModelId(model: string | null | undefined): boolean {
 }
 
 /**
- * Resolves a virtual model selector (e.g. `provider:openai`, `provider:openai-mini`)
- * into its concrete external provider and model string.
+ * Resolves a virtual model selector into its concrete external provider and model string.
+ * Updated to the current OpenAI GPT-6 lineup:
+ * - `provider:openai-astra` -> `gpt-6.3-astra` (flagship reasoning & coding)
+ * - `provider:openai-sol` / `provider:openai` -> `gpt-6.2-sol` (balanced pro default)
+ * - `provider:openai-terra` -> `gpt-6.1-terra` (visual reasoning & natural writing)
+ * - `provider:openai-luna` / `provider:openai-mini` -> `gpt-6-luna` (fast economical)
  */
 export function resolveExternalModelSpec(modelId: string): {
   provider: Exclude<AiProviderId, "gemini">;
   model?: string;
 } | null {
   switch (modelId) {
+    case "provider:openai-astra":
+      return {
+        provider: "openai",
+        model: process.env.OPENAI_ASTRA_MODEL?.trim() || "gpt-6.3-astra",
+      };
+    case "provider:openai-sol":
     case "provider:openai":
       return {
         provider: "openai",
-        model: process.env.OPENAI_MODEL?.trim() || "gpt-4o",
+        model: process.env.OPENAI_MODEL?.trim() || "gpt-6.2-sol",
       };
+    case "provider:openai-terra":
+      return {
+        provider: "openai",
+        model: process.env.OPENAI_TERRA_MODEL?.trim() || "gpt-6.1-terra",
+      };
+    case "provider:openai-luna":
     case "provider:openai-mini":
       return {
         provider: "openai",
-        model: process.env.OPENAI_MINI_MODEL?.trim() || "gpt-4o-mini",
+        model: process.env.OPENAI_MINI_MODEL?.trim() || "gpt-6-luna",
       };
     case "provider:anthropic":
       return {
@@ -110,7 +130,7 @@ export function getDefaultModelForProvider(provider: AiProviderId): string {
     case "gemini":
       return process.env.GEMINI_DEFAULT_MODEL?.trim() || "gemini-4-hydrogen";
     case "openai":
-      return process.env.OPENAI_MODEL?.trim() || "gpt-4o";
+      return process.env.OPENAI_MODEL?.trim() || "gpt-6.2-sol";
     case "anthropic":
       return (
         process.env.ANTHROPIC_MODEL?.trim() || "claude-sonnet-4-20250514"
@@ -133,12 +153,12 @@ export function getProviderStatuses(): ProviderStatusInfo[] {
     },
     {
       id: "openai",
-      label: "OpenAI ChatGPT",
-      shortLabel: "ChatGPT",
+      label: "OpenAI GPT-6",
+      shortLabel: "GPT-6",
       configured: isProviderConfigured("openai"),
       defaultModel: getDefaultModelForProvider("openai"),
       envKeyName: "OPENAI_API_KEY",
-      tierNote: "유료 선불 API (최소 $5 충전) · 전략/논리 교차 검증",
+      tierNote: "유료 API · GPT-6.3 Astra / 6.2 Sol / 6.1 Terra / 6 Luna",
     },
     {
       id: "anthropic",
@@ -181,7 +201,14 @@ export async function callExternalProvider(
       if (!apiKey) {
         throw new Error("OPENAI_API_KEY가 서버에 설정되지 않았습니다.");
       }
-      const model = req.model || getDefaultModelForProvider("openai");
+      const primaryModel = req.model || getDefaultModelForProvider("openai");
+      const fallbackOrder = [
+        primaryModel,
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+      ].filter((m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx);
+
       const hasJsonWord =
         /json/i.test(req.systemInstruction) || /json/i.test(req.prompt);
       const systemContent =
@@ -202,41 +229,57 @@ export async function callExternalProvider(
             ]
           : req.prompt;
 
-      const maxCompletionTokens = Math.min(16384, req.maxOutputTokens ?? 2048);
+      const maxCompletionTokens = Math.min(32768, req.maxOutputTokens ?? 2048);
 
-      const res = await fetch("https://api.openai.com/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: "system", content: systemContent },
-            { role: "user", content: userContent },
-          ],
-          max_completion_tokens: maxCompletionTokens,
-          ...(req.jsonMode ? { response_format: { type: "json_object" } } : {}),
-        }),
-        signal: controller.signal,
-      });
+      let lastErrMsg = "";
+      for (let i = 0; i < fallbackOrder.length; i += 1) {
+        const candidate = fallbackOrder[i];
+        const res = await fetch("https://api.openai.com/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model: candidate,
+            messages: [
+              { role: "system", content: systemContent },
+              { role: "user", content: userContent },
+            ],
+            max_completion_tokens: maxCompletionTokens,
+            ...(req.jsonMode
+              ? { response_format: { type: "json_object" } }
+              : {}),
+          }),
+          signal: controller.signal,
+        });
 
-      if (!res.ok) {
-        const errText = await res.text().catch(() => "");
-        throw new Error(`OpenAI API HTTP ${res.status}: ${errText.slice(0, 180)}`);
+        if (!res.ok) {
+          const errText = await res.text().catch(() => "");
+          lastErrMsg = `OpenAI API HTTP ${res.status} (${candidate}): ${errText.slice(0, 180)}`;
+          const isModelUnavailable =
+            res.status === 404 ||
+            res.status === 403 ||
+            /model_not_found|does not exist|not have access/i.test(errText);
+          if (isModelUnavailable && i < fallbackOrder.length - 1) {
+            continue;
+          }
+          throw new Error(lastErrMsg);
+        }
+
+        const data = (await res.json()) as {
+          model?: string;
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        const text = data.choices?.[0]?.message?.content?.trim() ?? "";
+        return {
+          provider: "openai",
+          modelUsed: `OpenAI · ${data.model || candidate}`,
+          outputText: text,
+        };
       }
 
-      const data = (await res.json()) as {
-        model?: string;
-        choices?: Array<{ message?: { content?: string } }>;
-      };
-      const text = data.choices?.[0]?.message?.content?.trim() ?? "";
-      return {
-        provider: "openai",
-        modelUsed: `ChatGPT · ${data.model || model}`,
-        outputText: text,
-      };
+      throw new Error(lastErrMsg || "OpenAI API 호출에 실패했습니다.");
     }
 
     if (req.provider === "anthropic") {
@@ -346,4 +389,87 @@ export function resolveSeatProvider(
     }
   }
   return "gemini";
+}
+
+/**
+ * Generates natural-sounding Korean voiceover MP3 via OpenAI Speech API (`gpt-4o-mini-tts`).
+ * CEO-only paid feature (~$0.015 per minute of audio).
+ */
+export async function synthesizeOpenAiSpeech(params: {
+  text: string;
+  voice: string;
+  instructions?: string;
+  timeoutMs?: number;
+}): Promise<Buffer> {
+  const apiKey = process.env.OPENAI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error("OPENAI_API_KEY가 서버에 설정되지 않았습니다.");
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), params.timeoutMs ?? 30_000);
+
+  const cleanVoice = [
+    "coral",
+    "nova",
+    "alloy",
+    "echo",
+    "shimmer",
+    "onyx",
+    "sage",
+    "ash",
+  ].includes(params.voice)
+    ? params.voice
+    : "coral";
+
+  const ttsModel = process.env.OPENAI_TTS_MODEL?.trim() || "gpt-4o-mini-tts";
+  const defaultInstructions =
+    "자연스럽고 따뜻한 한국어 여행 브이로거 말투로, 기계음 느낌 없이 또박또박 리듬감 있게 말해 주세요.";
+
+  try {
+    const res = await fetch("https://api.openai.com/v1/audio/speech", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: ttsModel,
+        voice: cleanVoice,
+        input: params.text,
+        instructions: params.instructions || defaultInstructions,
+        response_format: "mp3",
+      }),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      // Fallback to tts-1 if gpt-4o-mini-tts is unavailable on the account
+      const fallbackRes = await fetch("https://api.openai.com/v1/audio/speech", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: "tts-1",
+          voice: cleanVoice === "coral" || cleanVoice === "sage" || cleanVoice === "ash" ? "nova" : cleanVoice,
+          input: params.text,
+          response_format: "mp3",
+        }),
+        signal: controller.signal,
+      });
+      if (!fallbackRes.ok) {
+        const errText = await fallbackRes.text().catch(() => "");
+        throw new Error(
+          `OpenAI TTS HTTP ${fallbackRes.status}: ${errText.slice(0, 160)}`
+        );
+      }
+      return Buffer.from(await fallbackRes.arrayBuffer());
+    }
+
+    return Buffer.from(await res.arrayBuffer());
+  } finally {
+    clearTimeout(timer);
+  }
 }

@@ -9,19 +9,25 @@ import {
   Clapperboard,
   Copy,
   Download,
+  ExternalLink,
   FileText,
   Film,
   HardDrive,
   Image as ImageIcon,
+  Link2,
   Loader2,
+  Mic,
   Music,
+  Play,
   Save,
   Scissors,
   Sliders,
   Sparkles,
+  Square,
   Trash2,
   Type,
   Upload,
+  Video,
   Volume2,
   Wand2,
 } from "lucide-react";
@@ -33,11 +39,14 @@ import type {
   YoutubeEditableScene,
   YoutubeOriginalAudioMode,
   YoutubeRenderJobRecord,
+  YoutubeSharedBgmRecord,
   YoutubeSubtitlePosition,
   YoutubeSubtitlePreset,
   YoutubeSubtitleSize,
   YoutubeSubtitleStyleConfig,
+  YoutubeTransitionStyle,
   YoutubeVideoRecord,
+  YoutubeVoiceId,
 } from "@/lib/db";
 import type { YoutubeRenderEnvironment } from "@/lib/youtube-studio";
 
@@ -46,6 +55,7 @@ const INITIAL_AUDIO_MIX: YoutubeAudioMixConfig = {
   originalVolume: 35,
   narrationVolume: 100,
   bgmClipId: null,
+  sharedBgmId: null,
   bgmVolume: 22,
 };
 
@@ -57,6 +67,11 @@ const INITIAL_SUBTITLE_STYLE: YoutubeSubtitleStyleConfig = {
   textColor: "#FFFFFF",
   outlineColor: "#000000",
   bgBox: false,
+  fontFamily: "auto",
+  headerEnabled: false,
+  headerText: "",
+  rhythmicSplit: true,
+  transition: "fade",
 };
 
 const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4MB chunks for safe 300MB+ video uploads
@@ -67,6 +82,14 @@ const SUBTITLE_COLOR_SWATCHES = [
   { hex: "#6EE7B7", label: "민트" },
   { hex: "#7DD3FC", label: "스카이" },
 ] as const;
+
+interface YoutubeOAuthStatus {
+  envConfigured: boolean;
+  connected: boolean;
+  channelTitle: string | null;
+  channelHandle: string | null;
+  redirectUri?: string;
+}
 
 interface YoutubeStudioPanelProps {
   taskId: string;
@@ -101,6 +124,10 @@ export function YoutubeStudioPanel({
 }: YoutubeStudioPanelProps) {
   const clipInputRef = useRef<HTMLInputElement | null>(null);
   const bgmInputRef = useRef<HTMLInputElement | null>(null);
+  const sharedBgmInputRef = useRef<HTMLInputElement | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
 
   const [isLoadingStudio, setIsLoadingStudio] = useState(true);
   const [renderEnv, setRenderEnv] = useState<YoutubeRenderEnvironment | null>(
@@ -108,12 +135,30 @@ export function YoutubeStudioPanel({
   );
   const [clips, setClips] = useState<YoutubeClipRecord[]>([]);
   const [bgmClips, setBgmClips] = useState<YoutubeClipRecord[]>([]);
+  const [sharedBgms, setSharedBgms] = useState<YoutubeSharedBgmRecord[]>([]);
+  const [playingBgmId, setPlayingBgmId] = useState<number | null>(null);
+  const [isUploadingSharedBgm, setIsUploadingSharedBgm] = useState(false);
+
   const [diskUsageBytes, setDiskUsageBytes] = useState(0);
   const [draft, setDraft] = useState<YoutubeDraftRecord | null>(null);
   const [videos, setVideos] = useState<YoutubeVideoRecord[]>(initialVideos);
   const [selectedVideoId, setSelectedVideoId] = useState<number | null>(
     initialVideos[0]?.id ?? null
   );
+
+  // Direct Mic Recording state
+  const [recordingSceneId, setRecordingSceneId] = useState<string | null>(null);
+  const [uploadingVoiceSceneId, setUploadingVoiceSceneId] = useState<
+    string | null
+  >(null);
+
+  // YouTube OAuth & Direct Publish state (CEO-only)
+  const [ytOAuth, setYtOAuth] = useState<YoutubeOAuthStatus | null>(null);
+  const [ytPrivacy, setYtPrivacy] = useState<"private" | "unlisted" | "public">(
+    "private"
+  );
+  const [isPublishingYt, setIsPublishingYt] = useState(false);
+  const [ytPublishNotice, setYtPublishNotice] = useState<string | null>(null);
 
   // Upload progress state
   const [uploadingStatus, setUploadingStatus] = useState<{
@@ -125,9 +170,9 @@ export function YoutubeStudioPanel({
 
   // AI Draft generation state
   const [draftAspectRatio, setDraftAspectRatio] =
-    useState<YoutubeAspectRatio>("16:9");
-  const [draftVoice, setDraftVoice] = useState<"female" | "male" | "none">(
-    "female"
+    useState<YoutubeAspectRatio>("9:16");
+  const [draftVoice, setDraftVoice] = useState<YoutubeVoiceId>(
+    !isGuest && isOpenAiConnected ? "openai:coral" : "female"
   );
   const [draftPrompt, setDraftPrompt] = useState("");
   const [draftModel, setDraftModel] = useState<string>(
@@ -154,7 +199,7 @@ export function YoutubeStudioPanel({
   const activeVideo =
     videos.find((v) => v.id === selectedVideoId) ?? videos[0] ?? null;
 
-  // Initial load of Clip Bin, Draft, Videos & Active Render Job
+  // Initial load of Clip Bin, Shared BGM Library, Draft, Videos, Active Job & YouTube OAuth Status
   useEffect(() => {
     if (!isAuthenticated) {
       setIsLoadingStudio(false);
@@ -163,41 +208,62 @@ export function YoutubeStudioPanel({
     let cancelled = false;
     async function loadStudioState() {
       try {
-        const res = await fetch(`/api/workspace/tasks/${taskId}/youtube/clips`);
-        if (!res.ok) return;
-        const data = (await res.json()) as {
-          clips?: YoutubeClipRecord[];
-          bgmClips?: YoutubeClipRecord[];
-          draft?: YoutubeDraftRecord | null;
-          videos?: YoutubeVideoRecord[];
-          latestJob?: YoutubeRenderJobRecord | null;
-          renderEnv?: YoutubeRenderEnvironment | null;
-          diskUsageBytes?: number;
-        };
+        const [clipsRes, bgmRes, oauthRes] = await Promise.all([
+          fetch(`/api/workspace/tasks/${taskId}/youtube/clips`),
+          fetch("/api/workspace/youtube/bgm"),
+          !isGuest
+            ? fetch("/api/workspace/youtube/oauth/status")
+            : Promise.resolve(null),
+        ]);
+
         if (cancelled) return;
-        if (data.clips) setClips(data.clips);
-        if (data.bgmClips) setBgmClips(data.bgmClips);
-        if (data.draft) {
-          setDraft(data.draft);
-          setDraftAspectRatio(data.draft.aspectRatio);
-          setDraftVoice(data.draft.voice);
-        }
-        if (data.videos) {
-          setVideos(data.videos);
-          if (data.videos[0] && !selectedVideoId) {
-            setSelectedVideoId(data.videos[0].id);
+
+        if (clipsRes.ok) {
+          const data = (await clipsRes.json()) as {
+            clips?: YoutubeClipRecord[];
+            bgmClips?: YoutubeClipRecord[];
+            draft?: YoutubeDraftRecord | null;
+            videos?: YoutubeVideoRecord[];
+            latestJob?: YoutubeRenderJobRecord | null;
+            renderEnv?: YoutubeRenderEnvironment | null;
+            diskUsageBytes?: number;
+          };
+          if (data.clips) setClips(data.clips);
+          if (data.bgmClips) setBgmClips(data.bgmClips);
+          if (data.draft) {
+            setDraft(data.draft);
+            setDraftAspectRatio(data.draft.aspectRatio);
+            setDraftVoice(data.draft.voice);
+          }
+          if (data.videos) {
+            setVideos(data.videos);
+            if (data.videos[0] && !selectedVideoId) {
+              setSelectedVideoId(data.videos[0].id);
+            }
+          }
+          if (data.renderEnv) setRenderEnv(data.renderEnv);
+          if (typeof data.diskUsageBytes === "number") {
+            setDiskUsageBytes(data.diskUsageBytes);
+          }
+          if (
+            data.latestJob &&
+            (data.latestJob.status === "queued" ||
+              data.latestJob.status === "running")
+          ) {
+            setActiveJob(data.latestJob);
           }
         }
-        if (data.renderEnv) setRenderEnv(data.renderEnv);
-        if (typeof data.diskUsageBytes === "number") {
-          setDiskUsageBytes(data.diskUsageBytes);
+
+        if (bgmRes.ok) {
+          const bgmData = (await bgmRes.json()) as {
+            bgms?: YoutubeSharedBgmRecord[];
+          };
+          if (bgmData.bgms) setSharedBgms(bgmData.bgms);
         }
-        if (
-          data.latestJob &&
-          (data.latestJob.status === "queued" ||
-            data.latestJob.status === "running")
-        ) {
-          setActiveJob(data.latestJob);
+
+        if (oauthRes && oauthRes.ok) {
+          const oData = (await oauthRes.json()) as YoutubeOAuthStatus;
+          setYtOAuth(oData);
         }
       } catch {
         // Non-blocking initial load error
@@ -210,7 +276,7 @@ export function YoutubeStudioPanel({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [taskId, isAuthenticated]);
+  }, [taskId, isAuthenticated, isGuest]);
 
   // Poll active background render job every 2s until done/error
   useEffect(() => {
@@ -263,9 +329,85 @@ export function YoutubeStudioPanel({
     }
   }
 
-  /**
-   * Uploads one or more large files sequentially in 4MB chunks with live progress bar.
-   */
+  function handleTogglePreviewSharedBgm(bgmId: number) {
+    if (playingBgmId === bgmId) {
+      previewAudioRef.current?.pause();
+      setPlayingBgmId(null);
+      return;
+    }
+    if (previewAudioRef.current) {
+      previewAudioRef.current.src = `/api/workspace/youtube/bgm/${bgmId}`;
+      void previewAudioRef.current.play().catch(() => {
+        setPlayingBgmId(null);
+      });
+      setPlayingBgmId(bgmId);
+    }
+  }
+
+  async function handleUploadSharedBgm(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (sharedBgmInputRef.current) sharedBgmInputRef.current.value = "";
+    if (!file) return;
+
+    setIsUploadingSharedBgm(true);
+    setErrorMsg(null);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("mood", "유튜브 오디오 보관함");
+      const res = await fetch("/api/workspace/youtube/bgm", {
+        method: "POST",
+        body: fd,
+      });
+      const data = (await res.json()) as {
+        bgm?: YoutubeSharedBgmRecord;
+        error?: string;
+      };
+      if (!res.ok || !data.bgm) {
+        setErrorMsg(data.error ?? "공용 BGM 등록에 실패했습니다.");
+        return;
+      }
+      setSharedBgms((prev) => [data.bgm!, ...prev]);
+      setDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              audioMix: {
+                ...prev.audioMix,
+                sharedBgmId: data.bgm!.id,
+                bgmClipId: null,
+              },
+            }
+          : prev
+      );
+    } catch {
+      setErrorMsg("공용 BGM 업로드 중 오류가 발생했습니다.");
+    } finally {
+      setIsUploadingSharedBgm(false);
+    }
+  }
+
+  async function handleDeleteSharedBgm(id: number) {
+    setErrorMsg(null);
+    try {
+      const res = await fetch("/api/workspace/youtube/bgm", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+      });
+      if (res.ok) {
+        setSharedBgms((prev) => prev.filter((b) => b.id !== id));
+        setDraft((prev) =>
+          prev && prev.audioMix.sharedBgmId === id
+            ? { ...prev, audioMix: { ...prev.audioMix, sharedBgmId: null } }
+            : prev
+        );
+      }
+    } catch {
+      setErrorMsg("공용 BGM 삭제에 실패했습니다.");
+    }
+  }
+
   async function uploadFilesChunked(
     fileList: File[],
     mediaRole: "clip" | "bgm"
@@ -322,9 +464,8 @@ export function YoutubeStudioPanel({
         if (data.complete && data.clip) {
           if (mediaRole === "bgm") {
             setBgmClips((prev) => [...prev, data.clip!]);
-            // Automatically select first uploaded BGM in draft if none selected
             setDraft((prev) =>
-              prev && !prev.audioMix.bgmClipId
+              prev && !prev.audioMix.bgmClipId && !prev.audioMix.sharedBgmId
                 ? {
                     ...prev,
                     audioMix: { ...prev.audioMix, bgmClipId: data.clip!.id },
@@ -426,7 +567,7 @@ export function YoutubeStudioPanel({
   async function handleClearAllSourceClips() {
     if (
       !window.confirm(
-        "서버에 보관된 원본 영상/사진/BGM 클립을 모두 삭제해 디스크 공간을 비울까요?\n(이미 완성된 최종 MP4 영상은 삭제되지 않고 유지됩니다.)"
+        "서버에 보관된 원본 영상/사진/프로젝트 BGM을 모두 삭제해 디스크 공간을 비울까요?\n(완성된 최종 MP4 영상과 공용 BGM 라이브러리는 유지됩니다.)"
       )
     ) {
       return;
@@ -495,6 +636,7 @@ export function YoutubeStudioPanel({
       subtitle: `${taskTitle} #${idx + 1}`,
       narration: "",
       motion: c.mediaKind === "image" ? "zoom-in" : "static",
+      voiceRecordingFile: null,
     }));
     setDraft({
       taskId,
@@ -503,12 +645,18 @@ export function YoutubeStudioPanel({
       audioMix: {
         ...INITIAL_AUDIO_MIX,
         bgmClipId: bgmClips[0]?.id ?? null,
+        sharedBgmId:
+          !bgmClips[0] && sharedBgms[0] ? sharedBgms[0].id : null,
       },
-      subtitleStyle: { ...INITIAL_SUBTITLE_STYLE },
+      subtitleStyle: {
+        ...INITIAL_SUBTITLE_STYLE,
+        headerEnabled: draftAspectRatio === "9:16",
+        headerText: taskTitle.slice(0, 24),
+      },
       seo: {
         videoTitle: taskTitle,
-        description: `${taskTitle}\n\n#유튜브 #브이로그`,
-        tags: ["유튜브", "브이로그"],
+        description: `${taskTitle}\n\n#유튜브 #쇼츠 #여행브이로그`,
+        tags: ["유튜브", "쇼츠", "여행브이로그"],
         thumbnailCopy: taskTitle.slice(0, 24),
       },
       scenes: manualScenes,
@@ -556,12 +704,93 @@ export function YoutubeStudioPanel({
     }
   }
 
+  async function handleToggleRecordVoice(scene: YoutubeEditableScene) {
+    if (recordingSceneId === scene.id) {
+      mediaRecorderRef.current?.stop();
+      setRecordingSceneId(null);
+      return;
+    }
+
+    if (recordingSceneId) {
+      mediaRecorderRef.current?.stop();
+      setRecordingSceneId(null);
+    }
+
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices?.getUserMedia
+    ) {
+      setErrorMsg(
+        "이 브라우저에서는 마이크 녹음을 지원하지 않습니다. HTTPS 환경(hideawaylab.kr)에서 마이크 권한을 허용해 주세요."
+      );
+      return;
+    }
+
+    setErrorMsg(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      recordedChunksRef.current = [];
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) recordedChunksRef.current.push(ev.data);
+      };
+
+      recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(recordedChunksRef.current, {
+          type: recorder.mimeType || "audio/webm",
+        });
+        if (blob.size === 0) return;
+
+        void (async () => {
+          setUploadingVoiceSceneId(scene.id);
+          try {
+            const fd = new FormData();
+            fd.append("audio", blob, `voice_${scene.id}.webm`);
+            const res = await fetch(
+              `/api/workspace/tasks/${taskId}/youtube/voice`,
+              { method: "POST", body: fd }
+            );
+            const data = (await res.json()) as {
+              fileName?: string;
+              durationSec?: number;
+              error?: string;
+            };
+            if (!res.ok || !data.fileName) {
+              setErrorMsg(data.error ?? "녹음 저장에 실패했습니다.");
+              return;
+            }
+            updateScene(scene.id, {
+              voiceRecordingFile: data.fileName,
+              ...(data.durationSec && data.durationSec > scene.durationSec
+                ? { durationSec: Math.round((data.durationSec + 0.4) * 10) / 10 }
+                : {}),
+            });
+          } catch {
+            setErrorMsg("녹음 업로드 중 오류가 발생했습니다.");
+          } finally {
+            setUploadingVoiceSceneId(null);
+          }
+        })();
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setRecordingSceneId(scene.id);
+    } catch {
+      setErrorMsg(
+        "마이크 접근이 거부되었습니다. 브라우저 주소창 왼쪽 자물쇠 아이콘에서 마이크 권한을 허용해 주세요."
+      );
+    }
+  }
+
   async function handleRewriteSceneWithAi(scene: YoutubeEditableScene) {
     if (!draft || !isAuthenticated) return;
     const clip = clips.find((c) => c.id === scene.clipId);
     const instruction = window.prompt(
-      "이 장면의 자막과 나레이션을 어떻게 바꿀까요? (예: 좀 더 감성적으로, 재치 있게, 짧고 강렬하게)",
-      "좀 더 자연스럽고 몰입감 있게 다듬어 줘"
+      "이 장면의 자막과 나레이션을 어떻게 바꿀까요? (예: 좀 더 유쾌하고 쇼츠 느낌 나게, 감성적으로)",
+      "100만 여행 쇼츠처럼 짧고 센스 있는 구어체로 다듬어 줘"
     );
     if (instruction === null) return;
 
@@ -689,6 +918,57 @@ export function YoutubeStudioPanel({
     }
   }
 
+  async function handlePublishToYoutube(video: YoutubeVideoRecord) {
+    if (isGuest) return;
+    setErrorMsg(null);
+    setYtPublishNotice(null);
+    setIsPublishingYt(true);
+    try {
+      const res = await fetch(
+        `/api/workspace/tasks/${taskId}/youtube/${video.id}/publish`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ privacyStatus: ytPrivacy }),
+        }
+      );
+      const data = (await res.json()) as {
+        video?: YoutubeVideoRecord;
+        upload?: {
+          youtubeVideoId: string;
+          studioEditUrl: string;
+          privacyStatus: string;
+          channelTitle: string;
+        };
+        error?: string;
+      };
+      if (!res.ok || !data.video) {
+        setErrorMsg(data.error ?? "유튜브 채널 업로드에 실패했습니다.");
+        return;
+      }
+      setVideos((prev) =>
+        prev.map((v) => (v.id === data.video!.id ? data.video! : v))
+      );
+      setYtPublishNotice(
+        `✅ "${data.upload?.channelTitle ?? "하이드어웨이 로그"}" 채널에 업로드 완료! (${data.upload?.privacyStatus ?? ytPrivacy})`
+      );
+    } catch {
+      setErrorMsg("유튜브 업로드 중 네트워크 오류가 발생했습니다.");
+    } finally {
+      setIsPublishingYt(false);
+    }
+  }
+
+  async function handleDisconnectYoutube() {
+    if (!window.confirm("연결된 유튜브 채널 연동을 해제할까요?")) return;
+    await fetch("/api/workspace/youtube/oauth/status", { method: "DELETE" });
+    setYtOAuth((prev) =>
+      prev
+        ? { ...prev, connected: false, channelTitle: null, channelHandle: null }
+        : prev
+    );
+  }
+
   const isRenderRunning =
     activeJob?.status === "queued" || activeJob?.status === "running";
 
@@ -704,15 +984,27 @@ export function YoutubeStudioPanel({
 
   const samplePreviewSubtitle =
     draft?.scenes.find((s) => s.enabled && s.subtitle.trim())?.subtitle ||
-    "여행의 하이라이트, 지금 시작합니다!";
+    "여기 아직도 모른다고요? 숨은 뷰!";
+
+  const selectedBgmDropdownValue = draft?.audioMix.sharedBgmId
+    ? `shared:${draft.audioMix.sharedBgmId}`
+    : draft?.audioMix.bgmClipId
+      ? `clip:${draft.audioMix.bgmClipId}`
+      : "";
 
   return (
     <div className="mt-5 space-y-5">
+      <audio
+        ref={previewAudioRef}
+        onEnded={() => setPlayingBgmId(null)}
+        className="hidden"
+      />
+
       {/* Top Engine & Disk Status Banner */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/10 bg-[#0d1016] px-4 py-3 text-xs">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-mono text-[11px] font-semibold text-rose-300">
-            YOUTUBE STUDIO PRO
+            YOUTUBE STUDIO PRO v3
           </span>
           {renderEnv && (
             <>
@@ -732,10 +1024,14 @@ export function YoutubeStudioPanel({
                     : "bg-white/10 text-zinc-400"
                 }`}
               >
-                무료 AI 음성:{" "}
-                {renderEnv.edgeTtsAvailable ? "준비됨" : "미설치"}
+                무료 성우: {renderEnv.edgeTtsAvailable ? "준비됨" : "미설치"}
               </span>
             </>
+          )}
+          {!isGuest && isOpenAiConnected && (
+            <span className="rounded-full border border-amber-400/30 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+              💎 GPT-6 &amp; OpenAI 자연스러운 성우 활성
+            </span>
           )}
           <span className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] text-zinc-300">
             <HardDrive className="h-3 w-3 text-sky-300" />
@@ -744,32 +1040,19 @@ export function YoutubeStudioPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {renderEnv &&
-            (!renderEnv.ffmpegAvailable || !renderEnv.edgeTtsAvailable) && (
-              <button
-                type="button"
-                onClick={() => void handleCopy(renderEnv.installHint, "install")}
-                className="inline-flex items-center gap-1 rounded-lg border border-amber-400/30 bg-amber-500/10 px-2.5 py-1 font-mono text-[10px] text-amber-200 hover:bg-amber-500/20"
-              >
-                {copiedKey === "install" ? (
-                  <Check className="h-3 w-3 text-emerald-300" />
-                ) : (
-                  <Copy className="h-3 w-3" />
-                )}
-                <span>
-                  {copiedKey === "install"
-                    ? "설치 명령 복사됨"
-                    : "서버 ffmpeg 설치 복사"}
-                </span>
-              </button>
-            )}
+          {!isGuest && ytOAuth?.connected && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-red-400/35 bg-red-500/15 px-2.5 py-0.5 text-[10px] font-medium text-red-200">
+              <Video className="h-3 w-3" />
+              {ytOAuth.channelTitle} ({ytOAuth.channelHandle || "연결됨"})
+            </span>
+          )}
           {(clips.length > 0 || bgmClips.length > 0) && isAuthenticated && (
             <button
               type="button"
               disabled={isRenderRunning}
               onClick={() => void handleClearAllSourceClips()}
               className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-white/5 px-2.5 py-1 text-[11px] text-zinc-400 transition hover:border-red-400/40 hover:bg-red-500/10 hover:text-red-200 disabled:opacity-40"
-              title="완성된 MP4는 남기고, 용량이 큰 원본 클립/BGM 파일만 서버에서 삭제합니다."
+              title="완성된 MP4와 공용 BGM은 남기고, 프로젝트 원본 클립만 정리합니다."
             >
               <Trash2 className="h-3 w-3" />
               <span>원본 클립 정리</span>
@@ -785,7 +1068,7 @@ export function YoutubeStudioPanel({
         </div>
       )}
 
-      {/* STEP 1: Chunked Large Clip Bin + BGM Library */}
+      {/* STEP 1: Chunked Large Clip Bin + Shared BGM Library */}
       <section className="no-print space-y-4 rounded-2xl border border-rose-400/25 bg-gradient-to-br from-rose-500/[0.07] to-[#0d1015] p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -793,13 +1076,12 @@ export function YoutubeStudioPanel({
               <span className="rounded-md bg-rose-500/25 px-2 py-0.5 font-mono text-[11px] text-rose-200">
                 STEP 1
               </span>
-              <span>여행 영상 · 사진 클립 보관함 &amp; 배경음악(BGM)</span>
+              <span>여행 영상 · 사진 클립 보관함 &amp; 공용 무료 BGM</span>
             </h3>
             <p className="mt-1 text-[11px] text-zinc-400">
               큰 스마트폰 여행 영상도 4MB씩 분할 업로드됩니다 (파일당 최대{" "}
               <strong className="text-zinc-200">{maxFileMbLabel}</strong> · 최대{" "}
-              {maxVisualClips}개). 올려둔 클립은 삭제 전까지 유지되어 자막·순서를
-              고쳐 몇 번이든 다시 렌더링할 수 있습니다.
+              {maxVisualClips}개).
             </p>
           </div>
 
@@ -841,10 +1123,10 @@ export function YoutubeStudioPanel({
               type="button"
               disabled={Boolean(uploadingStatus) || isRenderRunning}
               onClick={() => bgmInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-violet-400/35 bg-violet-500/15 px-3 py-2 text-xs font-semibold text-violet-100 transition hover:bg-violet-500/25 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/10 disabled:opacity-50"
             >
               <Music className="h-3.5 w-3.5" />
-              <span>BGM 추가 ({bgmClips.length})</span>
+              <span>이 프로젝트 BGM ({bgmClips.length})</span>
             </button>
           </div>
         </div>
@@ -962,59 +1244,143 @@ export function YoutubeStudioPanel({
           </div>
         )}
 
-        {/* Uploaded BGM Tracks */}
-        {bgmClips.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-3 text-xs">
-            <span className="inline-flex items-center gap-1 font-semibold text-violet-200">
-              <Music className="h-3.5 w-3.5" />
-              보관 중인 BGM:
-            </span>
-            {bgmClips.map((bgm) => (
-              <span
-                key={bgm.id}
-                className="inline-flex items-center gap-1.5 rounded-full border border-violet-400/30 bg-violet-500/15 px-2.5 py-1 text-[11px] text-violet-100"
-              >
-                <span className="max-w-[180px] truncate">
-                  {bgm.originalName}
-                </span>
-                <span className="text-[10px] opacity-75">
-                  ({Math.round(bgm.durationSec)}초)
-                </span>
+        {/* Shared Reusable BGM Library */}
+        <div className="space-y-2.5 rounded-xl border border-violet-400/20 bg-violet-500/[0.05] p-3.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="flex items-center gap-1.5 font-semibold text-violet-200">
+                <Music className="h-3.5 w-3.5" />
+                <span>공용 무료 BGM 라이브러리 (모든 영상에서 1클릭 재사용)</span>
+              </p>
+              <p className="mt-0.5 text-[10px] text-zinc-400">
+                저작권 0% 기본 무드 BGM을 바로 쓰거나,{" "}
+                <a
+                  href="https://studio.youtube.com/channel/UCL029mnewzNWV0F1SHcE9Cw/music"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-violet-300 underline hover:text-violet-200"
+                >
+                  YouTube 오디오 보관함
+                </a>
+                에서 받은 무료 MP3를 한 번만 등록해 두면 계속 재사용됩니다.
+              </p>
+            </div>
+
+            {!isGuest && (
+              <>
+                <input
+                  ref={sharedBgmInputRef}
+                  type="file"
+                  accept="audio/mpeg,audio/mp4,audio/wav,audio/aac,audio/ogg,.mp3,.m4a,.wav,.aac"
+                  onChange={(e) => void handleUploadSharedBgm(e)}
+                  disabled={isUploadingSharedBgm}
+                  className="hidden"
+                />
                 <button
                   type="button"
-                  onClick={() => void handleDeleteClip(bgm.id, true)}
-                  className="text-violet-300 hover:text-red-300"
-                  title="BGM 삭제"
+                  disabled={isUploadingSharedBgm}
+                  onClick={() => sharedBgmInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-violet-400/35 bg-violet-500/20 px-3 py-1.5 text-[11px] font-semibold text-violet-100 hover:bg-violet-500/30 disabled:opacity-50"
                 >
-                  <Trash2 className="h-3 w-3" />
+                  {isUploadingSharedBgm ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Upload className="h-3 w-3" />
+                  )}
+                  <span>+ 공용 BGM 영구 등록</span>
                 </button>
-              </span>
-            ))}
+              </>
+            )}
           </div>
-        )}
+
+          {sharedBgms.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {sharedBgms.map((bgm) => {
+                const isSelected = draft?.audioMix.sharedBgmId === bgm.id;
+                const isPlaying = playingBgmId === bgm.id;
+                return (
+                  <div
+                    key={bgm.id}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition ${
+                      isSelected
+                        ? "border-violet-300 bg-violet-500/30 text-white"
+                        : "border-white/10 bg-black/40 text-zinc-300"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleTogglePreviewSharedBgm(bgm.id)}
+                      className="rounded-full p-0.5 text-violet-200 hover:bg-white/15"
+                      title="미리듣기"
+                    >
+                      {isPlaying ? (
+                        <Square className="h-3 w-3 fill-current" />
+                      ) : (
+                        <Play className="h-3 w-3 fill-current" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateAudioMix({
+                          sharedBgmId: isSelected ? null : bgm.id,
+                          bgmClipId: null,
+                        })
+                      }
+                      className="max-w-[200px] truncate text-left hover:text-white"
+                      title="클릭해 이 영상의 BGM으로 선택"
+                    >
+                      {bgm.title}
+                    </button>
+                    {!bgm.isBuiltin && !isGuest && (
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteSharedBgm(bgm.id)}
+                        className="text-zinc-500 hover:text-red-300"
+                        title="공용 BGM 삭제"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </section>
 
-      {/* STEP 2: AI Storyboard Draft Generator */}
+      {/* STEP 2: AI Storyboard Draft Generator (Free Gemini vs Paid GPT-6) */}
       <section className="no-print space-y-3 rounded-2xl border border-white/12 bg-[#101218] p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="flex items-center gap-2 text-sm font-bold text-white">
-              <span className="rounded-md bg-sky-500/20 px-2 py-0.5 font-mono text-[11px] text-sky-200">
-                STEP 2
-              </span>
-              <span>AI 스토리보드 · 제목 · 자막 초안 만들기</span>
-            </h3>
-            <p className="mt-1 text-[11px] text-zinc-400">
-              바로 MP4를 굳히지 않고, AI가 클립 썸네일을 보고 제목·자막·나레이션
-              초안을 먼저 제안합니다. 초안을 보고 아래 STEP 3에서 대표님이 직접
-              수정하실 수 있습니다.
-            </p>
-          </div>
+        <div>
+          <h3 className="flex items-center gap-2 text-sm font-bold text-white">
+            <span className="rounded-md bg-sky-500/20 px-2 py-0.5 font-mono text-[11px] text-sky-200">
+              STEP 2
+            </span>
+            <span>AI 쇼츠·브이로그 스토리보드 초안 생성</span>
+          </h3>
+          <p className="mt-1 text-[11px] text-zinc-400">
+            AI가 썸네일을 보고 100만 여행 쇼츠 스타일의 3초 훅·구어체 자막·SEO를
+            먼저 제안합니다. 아래 STEP 3에서 마음대로 수정하실 수 있습니다.
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 text-xs">
-          {/* Aspect Ratio */}
           <div className="inline-flex rounded-xl border border-white/12 bg-black/40 p-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                setDraftAspectRatio("9:16");
+                setDraft((p) => (p ? { ...p, aspectRatio: "9:16" } : p));
+              }}
+              className={`rounded-lg px-3 py-1.5 font-medium transition ${
+                draftAspectRatio === "9:16"
+                  ? "bg-rose-500/25 text-rose-100"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              9:16 유튜브 쇼츠 (수익화 추천)
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -1029,49 +1395,49 @@ export function YoutubeStudioPanel({
             >
               16:9 유튜브 롱폼 (여행 브이로그)
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setDraftAspectRatio("9:16");
-                setDraft((p) => (p ? { ...p, aspectRatio: "9:16" } : p));
-              }}
-              className={`rounded-lg px-3 py-1.5 font-medium transition ${
-                draftAspectRatio === "9:16"
-                  ? "bg-rose-500/25 text-rose-100"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              9:16 유튜브 쇼츠
-            </button>
           </div>
 
-          {/* CEO Free vs Paid AI Model for Draft */}
           {!isGuest && (
-            <div className="inline-flex rounded-xl border border-white/12 bg-black/40 p-0.5">
-              <button
-                type="button"
-                onClick={() => setDraftModel("gemini-4-hydrogen")}
-                className={`rounded-lg px-2.5 py-1.5 font-medium transition ${
-                  draftModel !== "provider:openai"
-                    ? "bg-emerald-500/20 text-emerald-100"
-                    : "text-zinc-400 hover:text-zinc-200"
-                }`}
+            <label className="inline-flex items-center gap-1.5 rounded-xl border border-white/12 bg-black/40 px-2.5 py-1.5 text-zinc-400">
+              <span>대본 AI</span>
+              <select
+                value={draftModel}
+                onChange={(e) => setDraftModel(e.target.value)}
+                className="bg-transparent font-medium text-white focus:outline-none"
               >
-                🆓 무료 Gemini
-              </button>
-              <button
-                type="button"
-                disabled={!isOpenAiConnected}
-                onClick={() => setDraftModel("provider:openai")}
-                className={`rounded-lg px-2.5 py-1.5 font-medium transition disabled:opacity-40 ${
-                  draftModel === "provider:openai"
-                    ? "bg-amber-400/25 text-amber-100"
-                    : "text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                💎 유료 ChatGPT
-              </button>
-            </div>
+                <option value="gemini-4-hydrogen" className="bg-[#101217]">
+                  🆓 Gemini 4 Hydrogen (무료)
+                </option>
+                <option
+                  value="provider:openai-astra"
+                  disabled={!isOpenAiConnected}
+                  className="bg-[#101217]"
+                >
+                  💎 GPT-6.3 Astra (최상위)
+                </option>
+                <option
+                  value="provider:openai-sol"
+                  disabled={!isOpenAiConnected}
+                  className="bg-[#101217]"
+                >
+                  💎 GPT-6.2 Sol (밸런스 추천)
+                </option>
+                <option
+                  value="provider:openai-terra"
+                  disabled={!isOpenAiConnected}
+                  className="bg-[#101217]"
+                >
+                  💎 GPT-6.1 Terra (시각·작문 특화)
+                </option>
+                <option
+                  value="provider:openai-luna"
+                  disabled={!isOpenAiConnected}
+                  className="bg-[#101217]"
+                >
+                  💎 GPT-6 Luna (초고속)
+                </option>
+              </select>
+            </label>
           )}
         </div>
 
@@ -1081,14 +1447,12 @@ export function YoutubeStudioPanel({
             value={draftPrompt}
             onChange={(e) => setDraftPrompt(e.target.value)}
             disabled={isGeneratingDraft}
-            placeholder="원하는 분위기·컨셉을 적어 주세요 (예: 제주도 2박3일 가족여행 브이로그, 따뜻하고 유쾌한 자막 톤)"
+            placeholder="원하는 분위기·포인트를 적어 주세요 (예: 제주 숨은 오션뷰 카페 쇼츠, 친구한테 추천하듯 재치 있게)"
             className="flex-1 rounded-xl border border-white/12 bg-black/45 px-3.5 py-2.5 text-xs text-white placeholder:text-zinc-500 focus:border-sky-400/60 focus:outline-none"
           />
           <button
             type="button"
-            disabled={
-              isGeneratingDraft || clips.length === 0 || !hasAnyAiKey
-            }
+            disabled={isGeneratingDraft || clips.length === 0 || !hasAnyAiKey}
             onClick={() => void handleGenerateAiDraft()}
             className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-sky-500 px-4 py-2.5 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400 disabled:opacity-50"
           >
@@ -1118,7 +1482,7 @@ export function YoutubeStudioPanel({
         </div>
       </section>
 
-      {/* STEP 3: Interactive Human-in-the-Loop Editor (SEO + Audio Mix + Subtitle Style + Scene Cards) */}
+      {/* STEP 3: Interactive Human-in-the-Loop Editor */}
       {draft && (
         <section className="no-print space-y-5 rounded-2xl border border-emerald-400/25 bg-[#0e1117] p-5">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
@@ -1127,15 +1491,14 @@ export function YoutubeStudioPanel({
                 <span className="rounded-md bg-emerald-500/20 px-2 py-0.5 font-mono text-[11px] text-emerald-200">
                   STEP 3
                 </span>
-                <span>대표님 직접 편집 · 제목 / 자막 / 오디오 / 스타일</span>
+                <span>대표님 직접 편집 · 성우 / 녹음 / BGM / 쇼츠 자막</span>
               </h3>
               <p className="mt-0.5 text-[11px] text-zinc-400">
                 포함된 장면 {draft.scenes.filter((s) => s.enabled).length}개 ·
                 예상 총 길이{" "}
                 <strong className="text-emerald-200">
                   약 {Math.round(estimatedTotalSec)}초
-                </strong>{" "}
-                · 수정 후 바로 최종 MP4로 렌더링됩니다.
+                </strong>
               </p>
             </div>
 
@@ -1156,11 +1519,11 @@ export function YoutubeStudioPanel({
             </button>
           </div>
 
-          {/* 3A. Editable Title & YouTube SEO */}
+          {/* 3A. Editable Title & SEO */}
           <div className="grid gap-3 rounded-xl border border-white/10 bg-black/35 p-4 sm:grid-cols-2">
             <div className="space-y-1.5">
               <label className="text-[11px] font-semibold text-zinc-300">
-                유튜브 영상 제목 (직접 수정 가능)
+                유튜브 영상 제목
               </label>
               <input
                 type="text"
@@ -1177,41 +1540,7 @@ export function YoutubeStudioPanel({
 
             <div className="space-y-1.5">
               <label className="text-[11px] font-semibold text-zinc-300">
-                썸네일 핵심 문구
-              </label>
-              <input
-                type="text"
-                value={draft.seo.thumbnailCopy}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    seo: { ...draft.seo, thumbnailCopy: e.target.value },
-                  })
-                }
-                className="w-full rounded-lg border border-white/12 bg-[#0b0d12] px-3 py-2 text-xs text-white focus:border-emerald-400/60 focus:outline-none"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-[11px] font-semibold text-zinc-300">
-                유튜브 설명란
-              </label>
-              <textarea
-                rows={2}
-                value={draft.seo.description}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    seo: { ...draft.seo, description: e.target.value },
-                  })
-                }
-                className="w-full resize-none rounded-lg border border-white/12 bg-[#0b0d12] px-3 py-2 text-xs text-zinc-200 focus:border-emerald-400/60 focus:outline-none"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-[11px] font-semibold text-zinc-300">
-                해시태그 (쉼표로 구분)
+                해시태그 (쉼표 구분)
               </label>
               <input
                 type="text"
@@ -1231,18 +1560,35 @@ export function YoutubeStudioPanel({
                 className="w-full rounded-lg border border-white/12 bg-[#0b0d12] px-3 py-2 text-xs text-zinc-200 focus:border-emerald-400/60 focus:outline-none"
               />
             </div>
+
+            <div className="space-y-1.5 sm:col-span-2">
+              <label className="text-[11px] font-semibold text-zinc-300">
+                유튜브 설명란
+              </label>
+              <textarea
+                rows={2}
+                value={draft.seo.description}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    seo: { ...draft.seo, description: e.target.value },
+                  })
+                }
+                className="w-full resize-none rounded-lg border border-white/12 bg-[#0b0d12] px-3 py-2 text-xs text-zinc-200 focus:border-emerald-400/60 focus:outline-none"
+              />
+            </div>
           </div>
 
-          {/* 3B. Audio Mixer (Original Audio + AI Narration + BGM) & Subtitle Style Studio */}
+          {/* 3B. Audio Mixer + Subtitle & Video Style Studio */}
           <div className="grid gap-4 lg:grid-cols-2">
-            {/* Audio Mixer Panel */}
+            {/* Audio Mixer */}
             <div className="space-y-3 rounded-xl border border-violet-400/20 bg-violet-500/[0.04] p-4 text-xs">
               <p className="flex items-center gap-1.5 font-semibold text-violet-200">
                 <Sliders className="h-3.5 w-3.5" />
-                <span>오디오 믹서 (원본 소리 · AI 나레이션 · BGM)</span>
+                <span>오디오 믹서 (원본 소리 · 자연스러운 AI 성우 · BGM)</span>
               </p>
 
-              {/* Original travel clip audio */}
+              {/* Original Audio */}
               <div className="space-y-1.5 rounded-lg border border-white/8 bg-black/35 p-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-zinc-300">여행 영상 원본 소리</span>
@@ -1283,50 +1629,78 @@ export function YoutubeStudioPanel({
                 )}
               </div>
 
-              {/* AI Narration */}
+              {/* AI Voiceover (Free edge-tts vs Natural Paid OpenAI TTS) */}
               <div className="space-y-1.5 rounded-lg border border-white/8 bg-black/35 p-2.5">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1 text-zinc-300">
                     <Volume2 className="h-3.5 w-3.5 text-sky-300" />
-                    AI 나레이션 성우
+                    AI 성우 목소리
                   </span>
                   <select
                     value={draft.voice}
                     onChange={(e) => {
-                      const v = e.target.value as "female" | "male" | "none";
+                      const v = e.target.value as YoutubeVoiceId;
                       setDraftVoice(v);
                       setDraft({ ...draft, voice: v });
                     }}
-                    className="rounded border border-white/10 bg-[#101217] px-2 py-0.5 text-[11px] text-white"
+                    className="max-w-[235px] rounded border border-white/10 bg-[#101217] px-2 py-0.5 text-[11px] text-white"
                   >
-                    <option value="female">한국어 여성 (서현 · 무료)</option>
-                    <option value="male">한국어 남성 (인준 · 무료)</option>
-                    <option value="none">AI 나레이션 끄기 (자막/원본음)</option>
+                    {!isGuest && isOpenAiConnected && (
+                      <optgroup label="💎 자연스러운 OpenAI 성우 (1분당 ~20원)">
+                        <option value="openai:coral">
+                          💎 Coral (따뜻한 여성 · 여행 추천)
+                        </option>
+                        <option value="openai:nova">
+                          💎 Nova (밝고 경쾌한 여성 쇼츠)
+                        </option>
+                        <option value="openai:shimmer">
+                          💎 Shimmer (부드러운 감성 여성)
+                        </option>
+                        <option value="openai:echo">
+                          💎 Echo (차분한 남성 브이로그)
+                        </option>
+                        <option value="openai:onyx">
+                          💎 Onyx (신뢰감 있는 저음 남성)
+                        </option>
+                        <option value="openai:alloy">
+                          💎 Alloy (담백한 중성 톤)
+                        </option>
+                      </optgroup>
+                    )}
+                    <optgroup label="🆓 무료 성우 / 현장음 전용 (0원)">
+                      <option value="female">🆓 서현 (무료 edge-tts 여성)</option>
+                      <option value="male">🆓 인준 (무료 edge-tts 남성)</option>
+                      <option value="none">
+                        🔇 AI 성우 끄기 (원본 현장음 · 직접 녹음 전용)
+                      </option>
+                    </optgroup>
                   </select>
                 </div>
-                {draft.voice !== "none" && (
-                  <div className="flex items-center gap-2 text-[11px] text-zinc-400">
-                    <span>볼륨</span>
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      value={draft.audioMix.narrationVolume}
-                      onChange={(e) =>
-                        updateAudioMix({
-                          narrationVolume: Number(e.target.value),
-                        })
-                      }
-                      className="flex-1 accent-sky-400"
-                    />
-                    <span className="w-8 text-right font-mono text-zinc-200">
-                      {draft.audioMix.narrationVolume}%
-                    </span>
-                  </div>
-                )}
+                <p className="text-[10px] text-zinc-500">
+                  각 장면에서 <strong>[🎙️ 직접 녹음]</strong>을 하면 그 장면은 AI
+                  성우 대신 대표님 실제 목소리가 최우선 적용됩니다!
+                </p>
+                <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+                  <span>음성 볼륨</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={draft.audioMix.narrationVolume}
+                    onChange={(e) =>
+                      updateAudioMix({
+                        narrationVolume: Number(e.target.value),
+                      })
+                    }
+                    className="flex-1 accent-sky-400"
+                  />
+                  <span className="w-8 text-right font-mono text-zinc-200">
+                    {draft.audioMix.narrationVolume}%
+                  </span>
+                </div>
               </div>
 
-              {/* Background Music (BGM) */}
+              {/* Unified BGM Picker (Shared Library + Project BGM) */}
               <div className="space-y-1.5 rounded-lg border border-white/8 bg-black/35 p-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1 text-zinc-300">
@@ -1334,25 +1708,47 @@ export function YoutubeStudioPanel({
                     배경음악 (BGM)
                   </span>
                   <select
-                    value={draft.audioMix.bgmClipId ?? ""}
-                    onChange={(e) =>
-                      updateAudioMix({
-                        bgmClipId: e.target.value
-                          ? Number(e.target.value)
-                          : null,
-                      })
-                    }
-                    className="max-w-[200px] rounded border border-white/10 bg-[#101217] px-2 py-0.5 text-[11px] text-white"
+                    value={selectedBgmDropdownValue}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val.startsWith("shared:")) {
+                        updateAudioMix({
+                          sharedBgmId: Number(val.slice(7)),
+                          bgmClipId: null,
+                        });
+                      } else if (val.startsWith("clip:")) {
+                        updateAudioMix({
+                          bgmClipId: Number(val.slice(5)),
+                          sharedBgmId: null,
+                        });
+                      } else {
+                        updateAudioMix({ sharedBgmId: null, bgmClipId: null });
+                      }
+                    }}
+                    className="max-w-[235px] rounded border border-white/10 bg-[#101217] px-2 py-0.5 text-[11px] text-white"
                   >
                     <option value="">BGM 없음</option>
-                    {bgmClips.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.originalName} ({Math.round(b.durationSec)}초)
-                      </option>
-                    ))}
+                    {sharedBgms.length > 0 && (
+                      <optgroup label="공용 무료 BGM 라이브러리">
+                        {sharedBgms.map((b) => (
+                          <option key={`shared-${b.id}`} value={`shared:${b.id}`}>
+                            {b.title}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {bgmClips.length > 0 && (
+                      <optgroup label="이 프로젝트 전용 BGM">
+                        {bgmClips.map((b) => (
+                          <option key={`clip-${b.id}`} value={`clip:${b.id}`}>
+                            {b.originalName} ({Math.round(b.durationSec)}초)
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
                   </select>
                 </div>
-                {draft.audioMix.bgmClipId ? (
+                {selectedBgmDropdownValue && (
                   <div className="flex items-center gap-2 text-[11px] text-zinc-400">
                     <span>BGM 볼륨</span>
                     <input
@@ -1369,38 +1765,77 @@ export function YoutubeStudioPanel({
                       {draft.audioMix.bgmVolume}%
                     </span>
                   </div>
-                ) : (
-                  <p className="text-[10px] text-zinc-500">
-                    STEP 1에서 [BGM 추가]로 MP3/M4A 음원을 올리면 자동 반복·페이드아웃
-                    믹싱됩니다.
-                  </p>
                 )}
               </div>
             </div>
 
-            {/* Subtitle Style & Position Panel + Live Preview */}
+            {/* Subtitle Style, Font, Shorts Header Bar & Transitions */}
             <div className="space-y-3 rounded-xl border border-amber-400/20 bg-amber-500/[0.04] p-4 text-xs">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="flex items-center gap-1.5 font-semibold text-amber-200">
                   <Type className="h-3.5 w-3.5" />
-                  <span>자막 스타일 · 위치 · 색상 조절</span>
+                  <span>자막 스타일 · 상단 제목바 · 전환 효과</span>
                 </p>
-                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-200">
+                <div className="flex items-center gap-3 text-[11px] text-zinc-200">
+                  <label className="inline-flex cursor-pointer items-center gap-1">
+                    <input
+                      type="checkbox"
+                      checked={draft.subtitleStyle.enabled}
+                      onChange={(e) =>
+                        updateSubtitleStyle({ enabled: e.target.checked })
+                      }
+                      className="accent-amber-400"
+                    />
+                    <span>자막 굽기</span>
+                  </label>
+                  <label className="inline-flex cursor-pointer items-center gap-1">
+                    <input
+                      type="checkbox"
+                      checked={draft.subtitleStyle.rhythmicSplit !== false}
+                      onChange={(e) =>
+                        updateSubtitleStyle({ rhythmicSplit: e.target.checked })
+                      }
+                      className="accent-amber-400"
+                    />
+                    <span>리듬 끊어치기</span>
+                  </label>
+                </div>
+              </div>
+
+              {/* Shorts Pinned Header Title Bar */}
+              <div className="space-y-1.5 rounded-lg border border-white/8 bg-black/35 p-2.5">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-amber-100">
                   <input
                     type="checkbox"
-                    checked={draft.subtitleStyle.enabled}
+                    checked={Boolean(draft.subtitleStyle.headerEnabled)}
                     onChange={(e) =>
-                      updateSubtitleStyle({ enabled: e.target.checked })
+                      updateSubtitleStyle({
+                        headerEnabled: e.target.checked,
+                        headerText:
+                          draft.subtitleStyle.headerText ||
+                          draft.seo.videoTitle.slice(0, 24),
+                      })
                     }
                     className="accent-amber-400"
                   />
-                  <span>영상에 자막 굽기</span>
+                  <span>쇼츠 상단 고정 타이틀 바 표시</span>
                 </label>
+                {draft.subtitleStyle.headerEnabled && (
+                  <input
+                    type="text"
+                    value={draft.subtitleStyle.headerText ?? ""}
+                    onChange={(e) =>
+                      updateSubtitleStyle({ headerText: e.target.value })
+                    }
+                    placeholder="예: 📍 오사카 숨은 뷰 맛집 TOP 3"
+                    className="w-full rounded-md border border-white/12 bg-[#0b0d12] px-2.5 py-1 text-xs text-amber-100 focus:border-amber-400/60 focus:outline-none"
+                  />
+                )}
               </div>
 
               {draft.subtitleStyle.enabled && (
                 <>
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                     <label className="space-y-1">
                       <span className="text-[10px] text-zinc-400">프리셋</span>
                       <select
@@ -1415,10 +1850,10 @@ export function YoutubeStudioPanel({
                               preset === "shorts-bold" ? "#FFE066" : "#FFFFFF",
                           });
                         }}
-                        className="w-full rounded-lg border border-white/10 bg-[#101217] px-2.5 py-1.5 text-[11px] text-white"
+                        className="w-full rounded-lg border border-white/10 bg-[#101217] px-2 py-1 text-[11px] text-white"
                       >
-                        <option value="clean">깔끔 외곽선 (기본)</option>
-                        <option value="box">반투명 블랙 박스</option>
+                        <option value="clean">깔끔 외곽선</option>
+                        <option value="box">반투명 박스</option>
                         <option value="shorts-bold">쇼츠 굵은 강조</option>
                         <option value="cinema">감성 시네마</option>
                       </select>
@@ -1434,16 +1869,16 @@ export function YoutubeStudioPanel({
                               .value as YoutubeSubtitlePosition,
                           })
                         }
-                        className="w-full rounded-lg border border-white/10 bg-[#101217] px-2.5 py-1.5 text-[11px] text-white"
+                        className="w-full rounded-lg border border-white/10 bg-[#101217] px-2 py-1 text-[11px] text-white"
                       >
-                        <option value="bottom">하단 (추천)</option>
-                        <option value="middle">화면 중앙</option>
+                        <option value="bottom">하단</option>
+                        <option value="middle">중앙</option>
                         <option value="top">상단</option>
                       </select>
                     </label>
 
                     <label className="space-y-1">
-                      <span className="text-[10px] text-zinc-400">글자 크기</span>
+                      <span className="text-[10px] text-zinc-400">크기</span>
                       <select
                         value={draft.subtitleStyle.fontSize}
                         onChange={(e) =>
@@ -1451,19 +1886,50 @@ export function YoutubeStudioPanel({
                             fontSize: e.target.value as YoutubeSubtitleSize,
                           })
                         }
-                        className="w-full rounded-lg border border-white/10 bg-[#101217] px-2.5 py-1.5 text-[11px] text-white"
+                        className="w-full rounded-lg border border-white/10 bg-[#101217] px-2 py-1 text-[11px] text-white"
                       >
                         <option value="sm">작게</option>
-                        <option value="md">보통 (추천)</option>
-                        <option value="lg">크게 (쇼츠 강조)</option>
+                        <option value="md">보통</option>
+                        <option value="lg">크게</option>
+                      </select>
+                    </label>
+
+                    <label className="space-y-1">
+                      <span className="text-[10px] text-zinc-400">폰트</span>
+                      <select
+                        value={draft.subtitleStyle.fontFamily ?? "auto"}
+                        onChange={(e) =>
+                          updateSubtitleStyle({ fontFamily: e.target.value })
+                        }
+                        className="w-full rounded-lg border border-white/10 bg-[#101217] px-2 py-1 text-[11px] text-white"
+                      >
+                        <option value="auto">자동 (Noto Sans CJK)</option>
+                        <option value="Gmarket Sans Bold">Gmarket Sans</option>
+                        <option value="NanumSquareRound">나눔스퀘어라운드</option>
+                        <option value="NanumGothic">나눔고딕</option>
+                      </select>
+                    </label>
+
+                    <label className="space-y-1">
+                      <span className="text-[10px] text-zinc-400">컷 전환</span>
+                      <select
+                        value={draft.subtitleStyle.transition ?? "fade"}
+                        onChange={(e) =>
+                          updateSubtitleStyle({
+                            transition: e.target
+                              .value as YoutubeTransitionStyle,
+                          })
+                        }
+                        className="w-full rounded-lg border border-white/10 bg-[#101217] px-2 py-1 text-[11px] text-white"
+                      >
+                        <option value="fade">부드러운 페이드</option>
+                        <option value="none">빠른 직선 컷</option>
                       </select>
                     </label>
 
                     <div className="space-y-1">
-                      <span className="text-[10px] text-zinc-400">
-                        글자 색상
-                      </span>
-                      <div className="flex items-center gap-1.5 pt-1">
+                      <span className="text-[10px] text-zinc-400">색상</span>
+                      <div className="flex items-center gap-1.5 pt-0.5">
                         {SUBTITLE_COLOR_SWATCHES.map((sw) => (
                           <button
                             key={sw.hex}
@@ -1472,11 +1938,11 @@ export function YoutubeStudioPanel({
                               updateSubtitleStyle({ textColor: sw.hex })
                             }
                             title={sw.label}
-                            className={`h-6 w-6 rounded-full border-2 transition ${
+                            className={`h-5 w-5 rounded-full border-2 transition ${
                               draft.subtitleStyle.textColor.toUpperCase() ===
                               sw.hex
                                 ? "scale-110 border-white"
-                                : "border-white/25 opacity-75 hover:opacity-100"
+                                : "border-white/25 opacity-75"
                             }`}
                             style={{ backgroundColor: sw.hex }}
                           />
@@ -1485,9 +1951,9 @@ export function YoutubeStudioPanel({
                     </div>
                   </div>
 
-                  {/* Live Subtitle Style Miniature Preview */}
+                  {/* Live Subtitle + Header Bar Preview */}
                   <div
-                    className={`relative flex h-24 w-full flex-col overflow-hidden rounded-lg border border-white/12 bg-gradient-to-br from-slate-800 via-zinc-900 to-black px-3 py-2 ${
+                    className={`relative flex h-28 w-full flex-col overflow-hidden rounded-lg border border-white/12 bg-gradient-to-br from-slate-800 via-zinc-900 to-black px-3 py-2 ${
                       draft.subtitleStyle.position === "top"
                         ? "justify-start"
                         : draft.subtitleStyle.position === "middle"
@@ -1495,9 +1961,14 @@ export function YoutubeStudioPanel({
                           : "justify-end"
                     }`}
                   >
-                    <span className="pointer-events-none absolute right-2 top-1 font-mono text-[9px] text-zinc-500">
-                      자막 스타일 미리보기 ({draft.aspectRatio})
-                    </span>
+                    {draft.subtitleStyle.headerEnabled &&
+                      draft.subtitleStyle.headerText?.trim() && (
+                        <div className="absolute inset-x-0 top-1.5 text-center">
+                          <span className="inline-block rounded bg-black/75 px-2.5 py-0.5 text-[11px] font-bold text-[#FFE066]">
+                            {draft.subtitleStyle.headerText}
+                          </span>
+                        </div>
+                      )}
                     <div className="text-center">
                       <span
                         className={`inline-block break-keep rounded px-2 py-0.5 leading-snug ${
@@ -1534,12 +2005,12 @@ export function YoutubeStudioPanel({
             </div>
           </div>
 
-          {/* 3C. Scene-by-Scene Editable Storyboard Cards */}
+          {/* 3C. Scene-by-Scene Editor with Direct Mic Recording */}
           <div className="space-y-3">
             <p className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
               <Scissors className="h-3.5 w-3.5 text-emerald-300" />
               <span>
-                장면별 자막 · 나레이션 · 구간(트림) 직접 편집 (
+                장면별 자막 · 나레이션 · 직접 녹음 · 구간(트림) 편집 (
                 {draft.scenes.length}개 장면)
               </span>
             </p>
@@ -1548,6 +2019,9 @@ export function YoutubeStudioPanel({
               {draft.scenes.map((scene, idx) => {
                 const clip = clips.find((c) => c.id === scene.clipId);
                 const isVideo = clip?.mediaKind === "video";
+                const isRecordingThis = recordingSceneId === scene.id;
+                const isUploadingVoiceThis = uploadingVoiceSceneId === scene.id;
+
                 return (
                   <div
                     key={scene.id}
@@ -1558,7 +2032,6 @@ export function YoutubeStudioPanel({
                     }`}
                   >
                     <div className="flex flex-wrap items-start gap-3">
-                      {/* Scene Thumbnail + Controls */}
                       <div className="flex items-center gap-2">
                         <input
                           type="checkbox"
@@ -1567,7 +2040,6 @@ export function YoutubeStudioPanel({
                             updateScene(scene.id, { enabled: e.target.checked })
                           }
                           className="h-4 w-4 accent-emerald-400"
-                          title="이 장면을 최종 영상에 포함"
                         />
                         <div className="relative h-14 w-20 overflow-hidden rounded-lg border border-white/10 bg-zinc-900">
                           {clip &&
@@ -1589,7 +2061,6 @@ export function YoutubeStudioPanel({
                         </div>
                       </div>
 
-                      {/* Editable Subtitle, Narration & Trim */}
                       <div className="min-w-0 flex-1 space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="truncate font-medium text-zinc-200">
@@ -1605,7 +2076,7 @@ export function YoutubeStudioPanel({
                             {isVideo && (
                               <>
                                 <label className="inline-flex items-center gap-1 rounded bg-white/5 px-1.5 py-0.5 text-[10px] text-zinc-300">
-                                  <span>시작(초)</span>
+                                  <span>시작</span>
                                   <input
                                     type="number"
                                     min={0}
@@ -1619,11 +2090,11 @@ export function YoutubeStudioPanel({
                                         ),
                                       })
                                     }
-                                    className="w-12 rounded bg-black/60 px-1 text-right font-mono text-white"
+                                    className="w-11 rounded bg-black/60 px-1 text-right font-mono text-white"
                                   />
                                 </label>
                                 <label className="inline-flex items-center gap-1 rounded bg-white/5 px-1.5 py-0.5 text-[10px] text-zinc-300">
-                                  <span>끝(초)</span>
+                                  <span>끝</span>
                                   <input
                                     type="number"
                                     min={0}
@@ -1637,7 +2108,7 @@ export function YoutubeStudioPanel({
                                         ),
                                       })
                                     }
-                                    className="w-12 rounded bg-black/60 px-1 text-right font-mono text-white"
+                                    className="w-11 rounded bg-black/60 px-1 text-right font-mono text-white"
                                   />
                                 </label>
                               </>
@@ -1658,9 +2129,32 @@ export function YoutubeStudioPanel({
                                     ),
                                   })
                                 }
-                                className="w-12 rounded bg-black/60 px-1 text-right font-mono text-white"
+                                className="w-11 rounded bg-black/60 px-1 text-right font-mono text-white"
                               />
                             </label>
+
+                            <button
+                              type="button"
+                              disabled={isUploadingVoiceThis}
+                              onClick={() => void handleToggleRecordVoice(scene)}
+                              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-medium transition ${
+                                isRecordingThis
+                                  ? "animate-pulse border-red-400 bg-red-500/25 text-red-100"
+                                  : "border-emerald-400/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
+                              }`}
+                              title="브라우저 마이크로 대표님 실제 목소리를 이 장면에 바로 녹음합니다 (0원)"
+                            >
+                              {isUploadingVoiceThis ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : isRecordingThis ? (
+                                <Square className="h-2.5 w-2.5 fill-current" />
+                              ) : (
+                                <Mic className="h-3 w-3" />
+                              )}
+                              <span>
+                                {isRecordingThis ? "녹음 중지" : "직접 녹음"}
+                              </span>
+                            </button>
 
                             <button
                               type="button"
@@ -1702,7 +2196,7 @@ export function YoutubeStudioPanel({
                         <div className="grid gap-2 sm:grid-cols-2">
                           <div>
                             <span className="text-[10px] text-zinc-500">
-                              화면 자막 (비워두면 이 장면 자막 숨김)
+                              화면 자막
                             </span>
                             <input
                               type="text"
@@ -1728,11 +2222,35 @@ export function YoutubeStudioPanel({
                                   narration: e.target.value,
                                 })
                               }
-                              placeholder="AI 성우가 읽을 나레이션 (비워두면 무음)..."
+                              placeholder="AI 성우가 읽을 대본 (직접 녹음 시 녹음 우선)"
                               className="mt-0.5 w-full rounded-lg border border-white/10 bg-[#0b0d12] px-2.5 py-1.5 text-xs text-zinc-200 focus:border-emerald-400/60 focus:outline-none"
                             />
                           </div>
                         </div>
+
+                        {/* Inline playback for CEO's directly recorded voice clip */}
+                        {scene.voiceRecordingFile && (
+                          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-100">
+                            <Mic className="h-3.5 w-3.5 text-emerald-300" />
+                            <span>직접 녹음 적용됨:</span>
+                            <audio
+                              controls
+                              src={`/api/workspace/tasks/${taskId}/youtube/voice?file=${encodeURIComponent(scene.voiceRecordingFile)}`}
+                              className="h-7 max-w-[220px]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateScene(scene.id, {
+                                  voiceRecordingFile: null,
+                                })
+                              }
+                              className="ml-auto rounded px-2 py-0.5 text-[10px] text-zinc-300 hover:bg-red-500/20 hover:text-red-200"
+                            >
+                              녹음 제거
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1741,14 +2259,14 @@ export function YoutubeStudioPanel({
             </div>
           </div>
 
-          {/* STEP 4 Trigger: Async Background Render Button + Real-Time Progress */}
+          {/* STEP 4 Trigger: Async Background Render */}
           <div className="space-y-3 border-t border-white/10 pt-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="text-xs text-zinc-400">
                 <strong className="text-white">STEP 4 · 최종 MP4 렌더링</strong>
                 <p className="mt-0.5 text-[11px]">
-                  오라클 서버 백그라운드에서 안전하게 렌더링됩니다. 긴 여행 영상도
-                  브라우저 끊김 없이 진행률이 실시간 표시됩니다.
+                  수정한 자막·성우/직접녹음·BGM·전환 효과를 반영해 백그라운드에서
+                  최종 1080p MP4를 완성합니다.
                 </p>
               </div>
               <button
@@ -1817,7 +2335,7 @@ export function YoutubeStudioPanel({
         </section>
       )}
 
-      {/* Finished Videos Gallery & YouTube Upload Pack */}
+      {/* Finished Videos Gallery + One-Click YouTube Channel Upload */}
       {videos.length > 0 && activeVideo && (
         <section className="space-y-4 rounded-2xl border border-white/12 bg-[#0c0e13] p-5">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-3">
@@ -1834,6 +2352,7 @@ export function YoutubeStudioPanel({
                   }`}
                 >
                   v{v.version} ({v.aspectRatio} · {v.durationSec}s)
+                  {v.youtubeVideoId ? " 📺" : ""}
                 </button>
               ))}
             </div>
@@ -1845,7 +2364,7 @@ export function YoutubeStudioPanel({
                   className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400"
                 >
                   <Download className="h-3.5 w-3.5" />
-                  <span>MP4 영상 다운로드</span>
+                  <span>MP4 다운로드</span>
                 </a>
               )}
               <a
@@ -1853,7 +2372,7 @@ export function YoutubeStudioPanel({
                 className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs text-zinc-200 transition hover:bg-white/10"
               >
                 <FileText className="h-3.5 w-3.5" />
-                <span>SRT 자막 다운로드</span>
+                <span>SRT 자막</span>
               </a>
             </div>
           </div>
@@ -1882,10 +2401,134 @@ export function YoutubeStudioPanel({
             </div>
 
             <div className="space-y-3 lg:col-span-6">
+              {/* CEO One-Click YouTube Direct Upload Panel */}
+              {!isGuest && activeVideo.status === "ready" && (
+                <div className="space-y-3 rounded-xl border border-red-400/30 bg-gradient-to-br from-red-500/10 to-[#0e1016] p-4 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 font-bold text-red-200">
+                      <Video className="h-4 w-4 text-red-400" />
+                      <span>컨펌 후 유튜브 채널 바로 업로드 (0원)</span>
+                    </span>
+                    {ytOAuth?.connected && (
+                      <button
+                        type="button"
+                        onClick={() => void handleDisconnectYoutube()}
+                        className="text-[10px] text-zinc-400 underline hover:text-zinc-200"
+                      >
+                        연동 해제
+                      </button>
+                    )}
+                  </div>
+
+                  {ytPublishNotice && (
+                    <p className="rounded-lg border border-emerald-400/30 bg-emerald-500/15 px-3 py-2 text-emerald-100">
+                      {ytPublishNotice}
+                    </p>
+                  )}
+
+                  {activeVideo.youtubeVideoId && (
+                    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-400/30 bg-emerald-500/10 p-2.5 text-[11px] text-emerald-100">
+                      <span>
+                        유튜브 업로드됨 ({activeVideo.youtubePrivacy || "private"})
+                      </span>
+                      <a
+                        href={`https://studio.youtube.com/video/${activeVideo.youtubeVideoId}/edit`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 rounded bg-emerald-500 px-2 py-0.5 font-semibold text-zinc-950 hover:bg-emerald-400"
+                      >
+                        <span>Studio에서 공개 전환</span>
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                      {activeVideo.youtubeUrl && (
+                        <a
+                          href={activeVideo.youtubeUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-emerald-200 underline"
+                        >
+                          <span>영상 열기</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      )}
+                    </div>
+                  )}
+
+                  {ytOAuth?.connected ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={ytPrivacy}
+                        onChange={(e) =>
+                          setYtPrivacy(
+                            e.target.value as "private" | "unlisted" | "public"
+                          )
+                        }
+                        className="rounded-lg border border-white/15 bg-black/50 px-2.5 py-2 text-xs text-white"
+                      >
+                        <option value="private">비공개 (안전 검수 추천)</option>
+                        <option value="unlisted">일부 공개</option>
+                        <option value="public">즉시 공개</option>
+                      </select>
+                      <button
+                        type="button"
+                        disabled={isPublishingYt}
+                        onClick={() => void handlePublishToYoutube(activeVideo)}
+                        className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-red-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-red-500 disabled:opacity-50"
+                      >
+                        {isPublishingYt ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            <span>유튜브로 전송 중...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Video className="h-3.5 w-3.5" />
+                            <span>
+                              {ytOAuth.channelTitle || "하이드어웨이 로그"}에 바로
+                              업로드
+                            </span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  ) : ytOAuth?.envConfigured ? (
+                    <div className="space-y-2">
+                      <p className="text-[11px] text-zinc-300">
+                        최초 1회 구글 로그인으로{" "}
+                        <strong>하이드어웨이 로그 (@hideawaylog)</strong> 채널을
+                        연결하면 앞으로 컨펌 버튼 한 번으로 바로 올라갑니다.
+                      </p>
+                      <a
+                        href={`/api/workspace/youtube/oauth/start?returnTo=${encodeURIComponent(`/workspace/${taskId}`)}`}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-500"
+                      >
+                        <Link2 className="h-3.5 w-3.5" />
+                        <span>@hideawaylog 유튜브 채널 1회 연결하기</span>
+                      </a>
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5 text-[11px] text-zinc-400">
+                      <p>
+                        원클릭 유튜브 자동 업로드를 켜려면 오라클 서버{" "}
+                        <code>.env.local</code>에 무료 Google OAuth 키(
+                        <code>YOUTUBE_CLIENT_ID</code>,{" "}
+                        <code>YOUTUBE_CLIENT_SECRET</code>)를 추가해 주세요.
+                      </p>
+                      {ytOAuth?.redirectUri && (
+                        <p className="font-mono text-[10px] text-zinc-500">
+                          리디렉션 URI: {ytOAuth.redirectUri}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Copyable SEO Pack */}
               <div className="space-y-2 rounded-xl border border-white/10 bg-white/[0.02] p-4 text-xs">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-rose-200">
-                    유튜브 업로드 SEO 패키지 (복사해 바로 업로드)
+                    유튜브 업로드 SEO 패키지
                   </span>
                   <button
                     type="button"

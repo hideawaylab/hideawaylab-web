@@ -12,9 +12,12 @@ import {
   getTaskWithLogs,
   getYoutubeClip,
   getYoutubeDraft,
+  getYoutubeSharedBgm,
   listYoutubeClips,
+  listYoutubeSharedBgms,
   updateYoutubeRenderJob,
   upsertYoutubeDraft,
+  upsertYoutubeSharedBgm,
   type YoutubeAspectRatio,
   type YoutubeAudioMixConfig,
   type YoutubeClipKind,
@@ -24,8 +27,10 @@ import {
   type YoutubeRenderJobRecord,
   type YoutubeScenePlan,
   type YoutubeSeoPack,
+  type YoutubeSharedBgmRecord,
   type YoutubeSubtitleStyleConfig,
   type YoutubeVideoRecord,
+  type YoutubeVoiceId,
 } from "./db";
 import {
   callExternalProvider,
@@ -33,6 +38,7 @@ import {
   isProviderConfigured,
   resolveExternalModelSpec,
   supportsGeminiThinkingLevel,
+  synthesizeOpenAiSpeech,
   type ExternalProviderImage,
 } from "./ai-providers";
 
@@ -55,9 +61,114 @@ export interface UploadedYoutubeMedia {
   base64Preview?: string;
 }
 
-export type YoutubeVoiceChoice = "female" | "male" | "none";
+export type YoutubeVoiceChoice = YoutubeVoiceId;
 
 const YOUTUBE_DATA_ROOT = path.join(process.cwd(), "data", "youtube");
+
+export function getYoutubeSharedBgmDir(): string {
+  return path.join(YOUTUBE_DATA_ROOT, "bgm-library");
+}
+
+export function getYoutubeSharedBgmFilePath(fileName: string): string {
+  return path.join(getYoutubeSharedBgmDir(), path.basename(fileName));
+}
+
+export function getYoutubeVoicesDir(taskId: string): string {
+  return path.join(getYoutubeProjectDir(taskId), "voices");
+}
+
+export function getYoutubeVoiceFilePath(
+  taskId: string,
+  fileName: string
+): string {
+  return path.join(getYoutubeVoicesDir(taskId), path.basename(fileName));
+}
+
+/**
+ * Ensures 3 gentle, 100% copyright-free built-in ambient mood BGM loops exist
+ * in the Shared BGM Library so the CEO can test BGM immediately without hunting files.
+ */
+export async function ensureBuiltinSharedBgms(): Promise<
+  YoutubeSharedBgmRecord[]
+> {
+  const existing = listYoutubeSharedBgms();
+  const dir = getYoutubeSharedBgmDir();
+  fs.mkdirSync(dir, { recursive: true });
+
+  const builtins: Array<{
+    fileName: string;
+    title: string;
+    mood: string;
+    expr: string;
+  }> = [
+    {
+      fileName: "builtin_morning_warm.mp3",
+      title: "☀️ 따뜻한 아침 앰비언트 (내장 무료 · 저작권 0%)",
+      mood: "밝음·힐링",
+      // Soft Cmaj7 warm harmonic pad (C4 + E4 + G4 + B4 gentle slow tremolo)
+      expr: "0.14*sin(2*PI*261.63*t)+0.11*sin(2*PI*329.63*t)+0.10*sin(2*PI*392.00*t)+0.07*sin(2*PI*493.88*t)*(0.7+0.3*sin(2*PI*0.25*t))",
+    },
+    {
+      fileName: "builtin_sunset_chill.mp3",
+      title: "🌅 노을 감성 로파이 패드 (내장 무료 · 저작권 0%)",
+      mood: "감성·차분",
+      // Soft Fmaj7 dreamy sunset pad
+      expr: "0.14*sin(2*PI*174.61*t)+0.11*sin(2*PI*220.00*t)+0.10*sin(2*PI*261.63*t)+0.07*sin(2*PI*329.63*t)*(0.75+0.25*sin(2*PI*0.2*t))",
+    },
+    {
+      fileName: "builtin_breeze_minimal.mp3",
+      title: "🌊 산뜻한 바다 브리즈 (내장 무료 · 저작권 0%)",
+      mood: "여행·산뜻",
+      // Soft Gmaj9 airy pad
+      expr: "0.13*sin(2*PI*196.00*t)+0.11*sin(2*PI*246.94*t)+0.09*sin(2*PI*293.66*t)+0.07*sin(2*PI*369.99*t)*(0.7+0.3*sin(2*PI*0.33*t))",
+    },
+  ];
+
+  const hasFfmpeg = await checkBinaryExists("ffmpeg", ["-version"]);
+  if (hasFfmpeg) {
+    for (const item of builtins) {
+      const targetPath = getYoutubeSharedBgmFilePath(item.fileName);
+      if (!fs.existsSync(targetPath)) {
+        try {
+          await execFileAsync(
+            "ffmpeg",
+            [
+              "-y",
+              "-f",
+              "lavfi",
+              "-i",
+              `aevalsrc=${item.expr}:s=44100:d=20`,
+              "-af",
+              "lowpass=f=1200,afade=t=in:st=0:d=1.5,afade=t=out:st=18.5:d=1.5",
+              "-ac",
+              "2",
+              "-b:a",
+              "128k",
+              targetPath,
+            ],
+            { timeout: 20_000 }
+          );
+        } catch {
+          // Ignore synthesis failure
+        }
+      }
+      if (fs.existsSync(targetPath)) {
+        const stat = fs.statSync(targetPath);
+        upsertYoutubeSharedBgm({
+          title: item.title,
+          mood: item.mood,
+          fileName: item.fileName,
+          durationSec: 20,
+          sizeBytes: stat.size,
+          isBuiltin: true,
+        });
+      }
+    }
+    return listYoutubeSharedBgms();
+  }
+
+  return existing;
+}
 
 export function getYoutubeProjectDir(taskId: string): string {
   const safeId = taskId.replace(/[^a-zA-Z0-9_-]/g, "");
@@ -355,6 +466,72 @@ export function hexToAssColor(hex: string, alphaHex = "00"): string {
   return `&H${alphaHex.toUpperCase()}${bb}${gg}${rr}`;
 }
 
+/**
+ * Splits a scene's subtitle into rhythmic 2~3 second short-form beats so viewers
+ * experience snappy YouTube Shorts pacing instead of a single static block.
+ */
+export function splitSubtitleRhythmically(
+  text: string,
+  startSec: number,
+  endSec: number,
+  maxBeatChars = 15
+): Array<{ text: string; startSec: number; endSec: number }> {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (!clean) return [];
+  const totalDur = Math.max(0.5, endSec - startSec);
+  if (totalDur < 3.4 || clean.length <= maxBeatChars) {
+    return [{ text: clean, startSec, endSec }];
+  }
+
+  // First try splitting by explicit clause breaks or punctuation
+  const rawParts = clean
+    .split(/(?<=[.!?·,/~])\s+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  const beats: string[] = [];
+  if (rawParts.length >= 2) {
+    for (const part of rawParts) {
+      if (beats.length > 0 && beats[beats.length - 1].length + part.length + 1 <= maxBeatChars) {
+        beats[beats.length - 1] = `${beats[beats.length - 1]} ${part}`;
+      } else {
+        beats.push(part);
+      }
+    }
+  } else {
+    // Split evenly by word boundaries into 2~3 punchy beats
+    const words = clean.split(" ");
+    let current = "";
+    for (const w of words) {
+      if (current && current.length + w.length + 1 > maxBeatChars) {
+        beats.push(current);
+        current = w;
+      } else {
+        current = current ? `${current} ${w}` : w;
+      }
+    }
+    if (current) beats.push(current);
+  }
+
+  if (beats.length <= 1) {
+    return [{ text: clean, startSec, endSec }];
+  }
+
+  const totalChars = beats.reduce((sum, b) => sum + Math.max(1, b.length), 0);
+  const out: Array<{ text: string; startSec: number; endSec: number }> = [];
+  let cursor = startSec;
+  for (let i = 0; i < beats.length; i += 1) {
+    const share = Math.max(1, beats[i].length) / totalChars;
+    const nextEnd =
+      i === beats.length - 1
+        ? endSec
+        : Math.round((cursor + totalDur * share) * 100) / 100;
+    out.push({ text: beats[i], startSec: cursor, endSec: nextEnd });
+    cursor = nextEnd;
+  }
+  return out;
+}
+
 export function generateAssSubtitleContent(
   scenes: YoutubeScenePlan[],
   aspectRatio: YoutubeAspectRatio,
@@ -365,6 +542,10 @@ export function generateAssSubtitleContent(
     ...DEFAULT_YOUTUBE_SUBTITLE_STYLE,
     ...(styleOverride ?? {}),
   };
+  const resolvedFont =
+    style.fontFamily && style.fontFamily !== "auto"
+      ? style.fontFamily
+      : fontName;
   const isShorts = aspectRatio === "9:16";
   const resX = isShorts ? 1080 : 1920;
   const resY = isShorts ? 1920 : 1080;
@@ -381,7 +562,7 @@ export function generateAssSubtitleContent(
   const marginV =
     style.position === "top"
       ? isShorts
-        ? 230
+        ? 260
         : 70
       : style.position === "middle"
         ? 40
@@ -424,6 +605,9 @@ export function generateAssSubtitleContent(
   const backAss = useBox ? "&H88000000" : "&H96000000";
   const boldFlag = style.preset === "cinema" ? 0 : -1;
 
+  const headerFontSize = isShorts ? 54 : 44;
+  const headerMarginV = isShorts ? 140 : 48;
+
   const header = [
     "[Script Info]",
     "ScriptType: v4.00+",
@@ -434,21 +618,54 @@ export function generateAssSubtitleContent(
     "",
     "[V4+ Styles]",
     "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-    `Style: Default,${fontName},${fontSize},${primaryAss},&H0000FFFF,${outlineAss},${backAss},${boldFlag},0,0,0,100,100,0,0,${borderStyle},${outlineWidth},${shadowDepth},${alignment},60,60,${marginV},1`,
+    `Style: Default,${resolvedFont},${fontSize},${primaryAss},&H0000FFFF,${outlineAss},${backAss},${boldFlag},0,0,0,100,100,0,0,${borderStyle},${outlineWidth},${shadowDepth},${alignment},60,60,${marginV},1`,
+    `Style: HeaderBar,${resolvedFont},${headerFontSize},&H0066E0FF,&H00FFFFFF,&HAA000000,&HAA000000,-1,0,0,0,100,100,0,0,3,12,0,8,50,50,${headerMarginV},1`,
     "",
     "[Events]",
     "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
   ];
 
-  const events = scenes
-    .filter((scene) => (scene.subtitle || "").trim().length > 0)
-    .map((scene) => {
-      const wrapped = wrapSubtitleLines(scene.subtitle, maxChars)
+  const events: string[] = [];
+
+  // Optional pinned Shorts Top Title Header Bar across entire video
+  if (
+    style.headerEnabled &&
+    style.headerText &&
+    style.headerText.trim().length > 0 &&
+    scenes.length > 0
+  ) {
+    const totalEnd = scenes[scenes.length - 1].endSec;
+    const cleanHeader = style.headerText
+      .trim()
+      .replace(/\\/g, "")
+      .replace(/[{}]/g, "");
+    events.push(
+      `Dialogue: 1,0:00:00.00,${formatAssTime(totalEnd)},HeaderBar,,0,0,0,,${cleanHeader}`
+    );
+  }
+
+  for (const scene of scenes) {
+    if (!(scene.subtitle || "").trim()) continue;
+    const beats =
+      style.rhythmicSplit !== false
+        ? splitSubtitleRhythmically(
+            scene.subtitle,
+            scene.startSec,
+            scene.endSec,
+            isShorts ? 14 : 22
+          )
+        : [{ text: scene.subtitle, startSec: scene.startSec, endSec: scene.endSec }];
+
+    for (const beat of beats) {
+      const wrapped = wrapSubtitleLines(beat.text, maxChars)
         .replace(/\\/g, "")
         .replace(/[{}]/g, "")
         .replace(/\n/g, "\\N");
-      return `Dialogue: 0,${formatAssTime(scene.startSec)},${formatAssTime(scene.endSec)},Default,,0,0,0,,${wrapped}`;
-    });
+      events.push(
+        `Dialogue: 0,${formatAssTime(beat.startSec)},${formatAssTime(beat.endSec)},Default,,0,0,0,,${wrapped}`
+      );
+    }
+  }
 
   return [...header, ...events, ""].join("\n");
 }
@@ -1252,14 +1469,15 @@ export async function generateYoutubeDraftWithAi(params: {
     .join("\n");
 
   const systemInstruction = [
-    "당신은 구독자 100만 유튜브 채널의 수석 PD이자 여행 브이로그·쇼츠 편집 감독 AI입니다.",
-    "업로드된 영상/사진 클립 목록과 첨부된 썸네일 이미지를 직접 보고, 대표님이 바로 수정·확정할 수 있는 고품질 편집 초안을 JSON으로 작성하세요.",
-    "규칙:",
+    "당신은 구독자 100만 한국어 여행·일상 유튜브 쇼츠 & 브이로그 전문 PD입니다.",
+    "업로드된 영상/사진 클립 목록과 첨부된 썸네일 이미지를 직접 보고, 시청자가 끝까지 보고 구독을 누르게 만드는 센스 있는 편집 초안을 JSON으로 작성하세요.",
+    "절대 금지: 딱딱한 다큐멘터리 말투, 교과서 같은 설명체('~에 대해 알아보겠습니다', '아름다운 풍경을 감상할 수 있습니다'), 진부한 인사말 금지!",
+    "필수 규칙:",
     "1. 모든 클립(0번부터 마지막까지)을 빠짐없이 순서대로 `scenes` 배열에 포함하세요.",
-    "2. 첫 번째 씬(mediaIndex: 0)은 시청자의 시선을 3초 안에 사로잡는 흥미로운 오프닝 자막·나레이션으로 작성하세요.",
-    "3. `subtitle`은 화면에 읽기 좋게 16~26자 내외의 핵심 자막 카피로 작성하세요.",
-    "4. `narration`은 자연스러운 한국어 구어체 1~2문장으로 작성하세요.",
-    "5. 동영상 클립은 원본 길이(또는 대표자 지정 구간)를 참고해 자연스러운 `durationSec`(최소 2.5초 ~ 최대 20초, 사진은 3~5초)을 제안하세요.",
+    "2. 첫 번째 씬(mediaIndex: 0)은 3초 안에 스크롤을 멈추게 하는 강력한 훅(예: '여기 아직도 모른다고요?', '진짜 현지인만 아는 숨은 뷰', '주말에 당장 떠나고 싶은 곳')으로 시작하세요.",
+    "3. `subtitle`은 리듬감 있게 읽히도록 짧고 임팩트 있는 구어체(12~24자, 필요 시 마침표·쉼표로 2박자 호흡)로 작성하세요.",
+    "4. `narration`은 친구에게 추천하듯 자연스럽고 생동감 있는 한국어 구어체 1~2문장(너무 길지 않게!)으로 작성하세요.",
+    "5. 동영상 클립은 원본 길이(또는 대표자 지정 구간)를 참고해 템포감 있는 `durationSec`(쇼츠는 2.5~6초, 롱폼은 4~15초, 사진은 3~4.5초)을 제안하세요.",
   ].join("\n");
 
   const schema = {
@@ -1539,8 +1757,13 @@ async function executeYoutubeRenderJob(
   const segmentFiles: string[] = [];
 
   try {
-    // 1. Optional TTS Synthesis (5% -> 28%)
-    const ttsVoice =
+    // 1. Voiceover Synthesis (Priority: CEO Direct Mic Recording -> OpenAI Natural TTS -> Free edge-tts) (5% -> 28%)
+    const isOpenAiVoice =
+      task.ownerType === "ceo" &&
+      draft.voice.startsWith("openai:") &&
+      isProviderConfigured("openai");
+    const openAiVoiceName = isOpenAiVoice ? draft.voice.slice(7) : null;
+    const edgeTtsVoice =
       draft.voice === "male"
         ? "ko-KR-InJoonNeural"
         : draft.voice === "female"
@@ -1556,9 +1779,13 @@ async function executeYoutubeRenderJob(
       const pct = 5 + Math.round(((i + 1) / resolvedItems.length) * 23);
       updateYoutubeRenderJob(jobId, {
         progress: pct,
-        stage: ttsVoice
-          ? `AI 한국어 나레이션 음성 합성 중 (${i + 1}/${resolvedItems.length})...`
-          : `장면 타임라인 계산 중 (${i + 1}/${resolvedItems.length})...`,
+        stage: editable.voiceRecordingFile
+          ? `대표자 직접 녹음 음성 불러오는 중 (${i + 1}/${resolvedItems.length})...`
+          : isOpenAiVoice
+            ? `OpenAI 자연스러운 AI 성우 합성 중 (${i + 1}/${resolvedItems.length})...`
+            : edgeTtsVoice
+              ? `무료 AI 한국어 나레이션 합성 중 (${i + 1}/${resolvedItems.length})...`
+              : `장면 타임라인 계산 중 (${i + 1}/${resolvedItems.length})...`,
       });
 
       let dur = Math.max(1.5, Math.min(60, Number(editable.durationSec) || 4));
@@ -1568,14 +1795,62 @@ async function executeYoutubeRenderJob(
       ) {
         dur = Math.max(
           1.5,
-          Math.min(60, Math.round((editable.trimEndSec - editable.trimStartSec) * 10) / 10)
+          Math.min(
+            60,
+            Math.round((editable.trimEndSec - editable.trimStartSec) * 10) / 10
+          )
         );
       }
 
       let ttsPath: string | null = null;
+
+      // Priority 1: CEO's direct recorded microphone voice clip for this scene
+      if (editable.voiceRecordingFile && audioMix.narrationVolume > 0) {
+        const recAbs = getYoutubeVoiceFilePath(
+          taskId,
+          editable.voiceRecordingFile
+        );
+        if (fs.existsSync(recAbs)) {
+          const recDur = await probeAudioDurationSec(recAbs);
+          ttsPath = recAbs;
+          anyAudioGenerated = true;
+          if (recDur && recDur > 0.25) {
+            dur = Math.max(dur, Math.round((recDur + 0.35) * 10) / 10);
+          }
+        }
+      }
+
+      // Priority 2: OpenAI Natural TTS (CEO paid option, gpt-4o-mini-tts)
       if (
+        !ttsPath &&
+        isOpenAiVoice &&
+        openAiVoiceName &&
+        audioMix.narrationVolume > 0 &&
+        editable.narration.trim().length > 0
+      ) {
+        const outMp3 = path.join(workDir, `tts_${i}.mp3`);
+        try {
+          const mp3Buf = await synthesizeOpenAiSpeech({
+            text: editable.narration.trim(),
+            voice: openAiVoiceName,
+          });
+          fs.writeFileSync(outMp3, mp3Buf);
+          const audioDur = await probeAudioDurationSec(outMp3);
+          if (audioDur && audioDur > 0.25) {
+            ttsPath = outMp3;
+            anyAudioGenerated = true;
+            dur = Math.max(dur, Math.round((audioDur + 0.35) * 10) / 10);
+          }
+        } catch {
+          ttsPath = null;
+        }
+      }
+
+      // Priority 3: Free edge-tts (or fallback if OpenAI TTS failed)
+      if (
+        !ttsPath &&
         renderEnv.edgeTtsAvailable &&
-        ttsVoice &&
+        (edgeTtsVoice || isOpenAiVoice) &&
         audioMix.narrationVolume > 0 &&
         editable.narration.trim().length > 0
       ) {
@@ -1585,7 +1860,7 @@ async function executeYoutubeRenderJob(
             "edge-tts",
             [
               "--voice",
-              ttsVoice,
+              edgeTtsVoice ?? "ko-KR-SunHiNeural",
               "--text",
               editable.narration.trim(),
               "--write-media",
@@ -1623,8 +1898,9 @@ async function executeYoutubeRenderJob(
       sceneTtsPaths.push(ttsPath);
     }
 
-    // 2. Render each scene segment with trim + backdrop scaling + original/TTS audio mix (28% -> 72%)
-    const baseVideoFilter = `[0:v]split=2[bg][fg];[bg]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},boxblur=20:5[bg2];[fg]scale=${width}:${height}:force_original_aspect_ratio=decrease[fg2];[bg2][fg2]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p[vout]`;
+    // 2. Render each scene segment with trim + backdrop scaling + optional fade transition + Ken Burns (28% -> 72%)
+    const useFadeTransition =
+      subtitleStyle.transition !== "none" && resolvedItems.length >= 2;
 
     for (let i = 0; i < resolvedItems.length; i += 1) {
       const { editable, clip, filePath } = resolvedItems[i];
@@ -1633,6 +1909,19 @@ async function executeYoutubeRenderJob(
       const segFile = `seg_${String(i).padStart(2, "0")}.mp4`;
       const segAbsPath = path.join(workDir, segFile);
       const durStr = scene.durationSec.toFixed(2);
+      const fadeOutStart = Math.max(0.1, scene.durationSec - 0.25).toFixed(2);
+
+      // Build crisp blurred-backdrop filter (+ subtle Ken Burns motion on photos + smooth fade edges)
+      const fadeChain = useFadeTransition
+        ? `${i > 0 ? ",fade=t=in:st=0:d=0.22" : ""}${i < resolvedItems.length - 1 ? `,fade=t=out:st=${fadeOutStart}:d=0.22` : ""}`
+        : "";
+      const photoMotionFilter =
+        clip.mediaKind === "image" && editable.motion === "zoom-in"
+          ? `scale=${Math.round(width * 1.1)}:${Math.round(height * 1.1)}:force_original_aspect_ratio=increase,crop=${width}:${height},zoompan=z='min(zoom+0.0008,1.12)':d=${Math.max(30, Math.round(scene.durationSec * 30))}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=${width}x${height}:fps=30,format=yuv420p${fadeChain}[vout]`
+          : null;
+      const baseVideoFilter = photoMotionFilter
+        ? `[0:v]${photoMotionFilter}`
+        : `[0:v]split=2[bg][fg];[bg]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},boxblur=20:5[bg2];[fg]scale=${width}:${height}:force_original_aspect_ratio=decrease[fg2];[bg2][fg2]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p${fadeChain}[vout]`;
 
       const pct = 28 + Math.round(((i + 1) / resolvedItems.length) * 44);
       updateYoutubeRenderJob(jobId, {
@@ -1770,18 +2059,25 @@ async function executeYoutubeRenderJob(
     const totalDurStr = Math.max(1, runningTime).toFixed(2);
     let currentVideoPath = rawMergedPath;
 
+    const sharedBgm =
+      audioMix.sharedBgmId && audioMix.bgmVolume > 0
+        ? getYoutubeSharedBgm(audioMix.sharedBgmId)
+        : null;
     const bgmClip =
-      audioMix.bgmClipId && audioMix.bgmVolume > 0
+      !sharedBgm && audioMix.bgmClipId && audioMix.bgmVolume > 0
         ? getYoutubeClip(audioMix.bgmClipId, taskId)
         : null;
-    const bgmAbsPath = bgmClip
-      ? getYoutubeClipFilePath(taskId, bgmClip.fileName)
-      : null;
+    const bgmLabel = sharedBgm?.title ?? bgmClip?.originalName ?? null;
+    const bgmAbsPath = sharedBgm
+      ? getYoutubeSharedBgmFilePath(sharedBgm.fileName)
+      : bgmClip
+        ? getYoutubeClipFilePath(taskId, bgmClip.fileName)
+        : null;
 
     if (bgmAbsPath && fs.existsSync(bgmAbsPath)) {
       updateYoutubeRenderJob(jobId, {
         progress: 85,
-        stage: `배경음악(BGM: ${bgmClip?.originalName}) 볼륨 밸런스 믹싱 중...`,
+        stage: `배경음악(BGM: ${bgmLabel}) 볼륨 밸런스 믹싱 중...`,
       });
       const bgmMergedPath = path.join(workDir, "merged_bgm.mp4");
       const bgmGain = Math.max(
@@ -1929,7 +2225,7 @@ async function executeYoutubeRenderJob(
         `**영상 제목**: ${saved.title}`,
         `**포맷**: ${draft.aspectRatio === "9:16" ? "9:16 쇼츠 (1080×1920)" : "16:9 롱폼 (1920×1080)"}`,
         `**길이**: ${totalDuration}초 (${plannedScenes.length}개 장면)`,
-        `**오디오 구성**: 원본소리(${audioMix.originalAudioMode}/${audioMix.originalVolume}%) · 나레이션(${draft.voice}/${audioMix.narrationVolume}%) · BGM(${bgmClip ? `${bgmClip.originalName} ${audioMix.bgmVolume}%` : "없음"})`,
+        `**오디오 구성**: 원본소리(${audioMix.originalAudioMode}/${audioMix.originalVolume}%) · 나레이션(${draft.voice}/${audioMix.narrationVolume}%) · BGM(${bgmLabel ? `${bgmLabel} ${audioMix.bgmVolume}%` : "없음"})`,
         `**자막 스타일**: ${subtitleStyle.enabled ? `${subtitleStyle.preset} · 위치 ${subtitleStyle.position} · 크기 ${subtitleStyle.fontSize}` : "화면 굽기 꺼짐 (SRT만 생성)"}`,
       ].join("\n"),
     });

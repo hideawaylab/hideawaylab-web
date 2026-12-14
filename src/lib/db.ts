@@ -15,13 +15,21 @@ export type LeaderModelId =
   | "gemini-4-argon"
   | "gemini-4-neon"
   | "provider:openai"
-  | "provider:openai-mini";
+  | "provider:openai-mini"
+  | "provider:openai-astra"
+  | "provider:openai-sol"
+  | "provider:openai-terra"
+  | "provider:openai-luna";
 export type WorkerModelId =
   | "gemini-3.5-flash-lite"
   | "gemini-3.1-flash-lite"
   | "gemini-4-hydrogen"
   | "provider:openai"
-  | "provider:openai-mini";
+  | "provider:openai-mini"
+  | "provider:openai-astra"
+  | "provider:openai-sol"
+  | "provider:openai-terra"
+  | "provider:openai-luna";
 export type ReviewVerdict = "PASS" | "REJECT" | "MEETING";
 export type TaskStatus = "진행 중" | "승인 대기" | "회의 소집" | "완료" | "오류";
 export type TaskCategory =
@@ -174,11 +182,46 @@ export interface YoutubeClipRecord {
   createdAt: string;
 }
 
+export type YoutubeVoiceId =
+  | "female"
+  | "male"
+  | "none"
+  | "openai:coral"
+  | "openai:nova"
+  | "openai:alloy"
+  | "openai:echo"
+  | "openai:shimmer"
+  | "openai:onyx";
+
+export type YoutubeTransitionStyle = "none" | "fade";
+
+export interface YoutubeSharedBgmRecord {
+  id: number;
+  title: string;
+  mood: string;
+  fileName: string;
+  durationSec: number;
+  sizeBytes: number;
+  isBuiltin: boolean;
+  createdAt: string;
+}
+
+export interface YoutubeOAuthRecord {
+  channelId: string;
+  channelTitle: string;
+  channelHandle: string | null;
+  refreshToken: string;
+  accessToken: string | null;
+  expiryMs: number;
+  updatedAt: string;
+}
+
 export interface YoutubeAudioMixConfig {
   originalAudioMode: YoutubeOriginalAudioMode;
   originalVolume: number; // 0..100
   narrationVolume: number; // 0..100
   bgmClipId: number | null;
+  sharedBgmId?: number | null;
   bgmVolume: number; // 0..100
 }
 
@@ -190,6 +233,11 @@ export interface YoutubeSubtitleStyleConfig {
   textColor: string; // #RRGGBB
   outlineColor: string; // #RRGGBB
   bgBox: boolean;
+  fontFamily?: string;
+  headerEnabled?: boolean;
+  headerText?: string;
+  rhythmicSplit?: boolean;
+  transition?: YoutubeTransitionStyle;
 }
 
 export interface YoutubeEditableScene {
@@ -202,12 +250,13 @@ export interface YoutubeEditableScene {
   subtitle: string;
   narration: string;
   motion: "zoom-in" | "zoom-out" | "pan-left" | "pan-right" | "static";
+  voiceRecordingFile?: string | null;
 }
 
 export interface YoutubeDraftRecord {
   taskId: string;
   aspectRatio: YoutubeAspectRatio;
-  voice: "female" | "male" | "none";
+  voice: YoutubeVoiceId;
   audioMix: YoutubeAudioMixConfig;
   subtitleStyle: YoutubeSubtitleStyleConfig;
   seo: YoutubeSeoPack;
@@ -233,6 +282,7 @@ export const DEFAULT_YOUTUBE_AUDIO_MIX: YoutubeAudioMixConfig = {
   originalVolume: 35,
   narrationVolume: 100,
   bgmClipId: null,
+  sharedBgmId: null,
   bgmVolume: 22,
 };
 
@@ -244,6 +294,11 @@ export const DEFAULT_YOUTUBE_SUBTITLE_STYLE: YoutubeSubtitleStyleConfig = {
   textColor: "#FFFFFF",
   outlineColor: "#000000",
   bgBox: false,
+  fontFamily: "auto",
+  headerEnabled: false,
+  headerText: "",
+  rhythmicSplit: true,
+  transition: "fade",
 };
 
 export interface YoutubeScenePlan {
@@ -281,6 +336,9 @@ export interface YoutubeVideoRecord {
   hasAudio: boolean;
   modelUsed: string;
   errorMessage: string | null;
+  youtubeVideoId?: string | null;
+  youtubeUrl?: string | null;
+  youtubePrivacy?: string | null;
   createdAt: string;
 }
 
@@ -378,6 +436,9 @@ interface RawYoutubeVideoRow {
   has_audio: number;
   model_used: string | null;
   error_message: string | null;
+  youtube_video_id: string | null;
+  youtube_url: string | null;
+  youtube_privacy: string | null;
   created_at: string;
 }
 
@@ -559,6 +620,28 @@ function getDb(): DatabaseSync {
       FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS youtube_shared_bgm (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      mood TEXT NOT NULL DEFAULT '일반',
+      file_name TEXT UNIQUE NOT NULL,
+      duration_sec REAL NOT NULL DEFAULT 30,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      is_builtin INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS youtube_oauth_tokens (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      channel_id TEXT NOT NULL,
+      channel_title TEXT NOT NULL,
+      channel_handle TEXT,
+      refresh_token TEXT NOT NULL,
+      access_token TEXT,
+      expiry_ms INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_agent_logs_task_id ON agent_logs(task_id);
     CREATE INDEX IF NOT EXISTS idx_project_messages_task_id ON project_messages(task_id);
     CREATE INDEX IF NOT EXISTS idx_generated_apps_task_id ON generated_apps(task_id);
@@ -673,6 +756,21 @@ function getDb(): DatabaseSync {
     {
       name: "qa_report_json",
       sql: "ALTER TABLE generated_apps ADD COLUMN qa_report_json TEXT",
+    },
+  ]);
+
+  ensureTableColumns(db, "youtube_videos", [
+    {
+      name: "youtube_video_id",
+      sql: "ALTER TABLE youtube_videos ADD COLUMN youtube_video_id TEXT",
+    },
+    {
+      name: "youtube_url",
+      sql: "ALTER TABLE youtube_videos ADD COLUMN youtube_url TEXT",
+    },
+    {
+      name: "youtube_privacy",
+      sql: "ALTER TABLE youtube_videos ADD COLUMN youtube_privacy TEXT",
     },
   ]);
 
@@ -1028,6 +1126,9 @@ function mapYoutubeVideoRow(row: RawYoutubeVideoRow): YoutubeVideoRecord {
     hasAudio: row.has_audio === 1,
     modelUsed: row.model_used ?? "gemini",
     errorMessage: row.error_message ?? null,
+    youtubeVideoId: row.youtube_video_id ?? null,
+    youtubeUrl: row.youtube_url ?? null,
+    youtubePrivacy: row.youtube_privacy ?? null,
     createdAt: row.created_at,
   };
 }
@@ -1793,6 +1894,25 @@ interface RawYoutubeDraftRow {
   updated_at: string;
 }
 
+const ALLOWED_YOUTUBE_VOICES = new Set<string>([
+  "female",
+  "male",
+  "none",
+  "openai:coral",
+  "openai:nova",
+  "openai:alloy",
+  "openai:echo",
+  "openai:shimmer",
+  "openai:onyx",
+]);
+
+export function normalizeYoutubeVoiceId(raw: unknown): YoutubeVoiceId {
+  if (typeof raw === "string" && ALLOWED_YOUTUBE_VOICES.has(raw)) {
+    return raw as YoutubeVoiceId;
+  }
+  return "female";
+}
+
 export function getYoutubeDraft(taskId: string): YoutubeDraftRecord | null {
   const db = getDb();
   const row = db
@@ -1830,8 +1950,7 @@ export function getYoutubeDraft(taskId: string): YoutubeDraftRecord | null {
   return {
     taskId: row.task_id,
     aspectRatio: row.aspect_ratio === "9:16" ? "9:16" : "16:9",
-    voice:
-      row.voice === "male" || row.voice === "none" ? row.voice : "female",
+    voice: normalizeYoutubeVoiceId(row.voice),
     audioMix,
     subtitleStyle,
     seo,
@@ -1844,7 +1963,7 @@ export function getYoutubeDraft(taskId: string): YoutubeDraftRecord | null {
 export function upsertYoutubeDraft(params: {
   taskId: string;
   aspectRatio: YoutubeAspectRatio;
-  voice: "female" | "male" | "none";
+  voice: YoutubeVoiceId;
   audioMix: YoutubeAudioMixConfig;
   subtitleStyle: YoutubeSubtitleStyleConfig;
   seo: YoutubeSeoPack;
@@ -1986,4 +2105,185 @@ export function getLatestYoutubeRenderJob(
     )
     .get(taskId) as RawYoutubeRenderJobRow | undefined;
   return row ? mapRenderJobRow(row) : null;
+}
+
+export function markYoutubeVideoUploaded(params: {
+  videoId: number;
+  taskId: string;
+  youtubeVideoId: string;
+  youtubeUrl: string;
+  youtubePrivacy: string;
+}): YoutubeVideoRecord | null {
+  const db = getDb();
+  db.prepare(
+    `UPDATE youtube_videos
+     SET youtube_video_id = ?, youtube_url = ?, youtube_privacy = ?
+     WHERE id = ? AND task_id = ?`
+  ).run(
+    params.youtubeVideoId,
+    params.youtubeUrl,
+    params.youtubePrivacy,
+    params.videoId,
+    params.taskId
+  );
+  const row = db
+    .prepare("SELECT * FROM youtube_videos WHERE id = ? AND task_id = ?")
+    .get(params.videoId, params.taskId) as RawYoutubeVideoRow | undefined;
+  return row ? mapYoutubeVideoRow(row) : null;
+}
+
+// === Shared BGM Library ===
+
+interface RawSharedBgmRow {
+  id: number;
+  title: string;
+  mood: string;
+  file_name: string;
+  duration_sec: number;
+  size_bytes: number;
+  is_builtin: number;
+  created_at: string;
+}
+
+function mapSharedBgmRow(row: RawSharedBgmRow): YoutubeSharedBgmRecord {
+  return {
+    id: row.id,
+    title: row.title,
+    mood: row.mood,
+    fileName: row.file_name,
+    durationSec: row.duration_sec ?? 30,
+    sizeBytes: row.size_bytes ?? 0,
+    isBuiltin: row.is_builtin === 1,
+    createdAt: row.created_at,
+  };
+}
+
+export function listYoutubeSharedBgms(): YoutubeSharedBgmRecord[] {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      "SELECT * FROM youtube_shared_bgm ORDER BY is_builtin ASC, id DESC"
+    )
+    .all() as unknown as RawSharedBgmRow[];
+  return rows.map(mapSharedBgmRow);
+}
+
+export function getYoutubeSharedBgm(
+  id: number
+): YoutubeSharedBgmRecord | null {
+  const db = getDb();
+  const row = db
+    .prepare("SELECT * FROM youtube_shared_bgm WHERE id = ?")
+    .get(id) as RawSharedBgmRow | undefined;
+  return row ? mapSharedBgmRow(row) : null;
+}
+
+export function upsertYoutubeSharedBgm(params: {
+  title: string;
+  mood: string;
+  fileName: string;
+  durationSec: number;
+  sizeBytes: number;
+  isBuiltin?: boolean;
+}): YoutubeSharedBgmRecord {
+  const db = getDb();
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO youtube_shared_bgm (title, mood, file_name, duration_sec, size_bytes, is_builtin, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(file_name) DO UPDATE SET
+       title = excluded.title,
+       mood = excluded.mood,
+       duration_sec = excluded.duration_sec,
+       size_bytes = excluded.size_bytes`
+  ).run(
+    params.title,
+    params.mood,
+    params.fileName,
+    params.durationSec,
+    params.sizeBytes,
+    params.isBuiltin ? 1 : 0,
+    now
+  );
+  const row = db
+    .prepare("SELECT * FROM youtube_shared_bgm WHERE file_name = ?")
+    .get(params.fileName) as unknown as RawSharedBgmRow;
+  return mapSharedBgmRow(row);
+}
+
+export function deleteYoutubeSharedBgm(id: number): boolean {
+  const db = getDb();
+  const res = db
+    .prepare("DELETE FROM youtube_shared_bgm WHERE id = ?")
+    .run(id);
+  return Number(res.changes) > 0;
+}
+
+// === YouTube Channel OAuth 2.0 (CEO-only server-side token store) ===
+
+interface RawYoutubeOAuthRow {
+  id: number;
+  channel_id: string;
+  channel_title: string;
+  channel_handle: string | null;
+  refresh_token: string;
+  access_token: string | null;
+  expiry_ms: number;
+  updated_at: string;
+}
+
+export function getYoutubeOAuthToken(): YoutubeOAuthRecord | null {
+  const db = getDb();
+  const row = db
+    .prepare("SELECT * FROM youtube_oauth_tokens WHERE id = 1")
+    .get() as RawYoutubeOAuthRow | undefined;
+  if (!row) return null;
+  return {
+    channelId: row.channel_id,
+    channelTitle: row.channel_title,
+    channelHandle: row.channel_handle ?? null,
+    refreshToken: row.refresh_token,
+    accessToken: row.access_token ?? null,
+    expiryMs: row.expiry_ms ?? 0,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function saveYoutubeOAuthToken(params: {
+  channelId: string;
+  channelTitle: string;
+  channelHandle?: string | null;
+  refreshToken: string;
+  accessToken?: string | null;
+  expiryMs?: number;
+}): YoutubeOAuthRecord {
+  const db = getDb();
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO youtube_oauth_tokens (
+      id, channel_id, channel_title, channel_handle, refresh_token, access_token, expiry_ms, updated_at
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      channel_id = excluded.channel_id,
+      channel_title = excluded.channel_title,
+      channel_handle = excluded.channel_handle,
+      refresh_token = COALESCE(NULLIF(excluded.refresh_token, ''), youtube_oauth_tokens.refresh_token),
+      access_token = excluded.access_token,
+      expiry_ms = excluded.expiry_ms,
+      updated_at = excluded.updated_at`
+  ).run(
+    params.channelId,
+    params.channelTitle,
+    params.channelHandle ?? null,
+    params.refreshToken,
+    params.accessToken ?? null,
+    params.expiryMs ?? 0,
+    now
+  );
+  return getYoutubeOAuthToken()!;
+}
+
+export function clearYoutubeOAuthToken(): void {
+  const db = getDb();
+  db.prepare("DELETE FROM youtube_oauth_tokens WHERE id = 1").run();
 }

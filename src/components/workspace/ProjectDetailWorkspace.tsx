@@ -140,20 +140,20 @@ export function ProjectDetailWorkspace({
     isGuest
       ? "gemini-3.5-flash-lite"
       : isTaskPaidTier && isOpenAiConnected
-        ? "provider:openai"
+        ? "provider:openai-sol"
         : "gemini-4-hydrogen"
   );
   const [chatTeamDiscussion, setChatTeamDiscussion] = useState(false);
   const [isSendingChat, setIsSendingChat] = useState(false);
   const [busyProposalId, setBusyProposalId] = useState<number | null>(null);
 
-  // App Builder state — CEO chooses Free (Gemini High) vs Paid (ChatGPT / Claude); Guest locked to Flash-Lite
+  // App Builder state — CEO chooses Free (Gemini High) vs Paid (GPT-6.3 Astra / Claude); Guest locked to Flash-Lite
   const [appPrompt, setAppPrompt] = useState("");
   const [appModel, setAppModel] = useState<string>(
     isGuest
       ? "gemini-3.5-flash-lite"
       : isTaskPaidTier && isOpenAiConnected
-        ? "provider:openai"
+        ? "provider:openai-astra"
         : isClaudeConnected
           ? "provider:anthropic"
           : "gemini-4-hydrogen"
@@ -1455,10 +1455,10 @@ export function ProjectDetailWorkspace({
                       <button
                         type="button"
                         disabled={isSendingChat || !isOpenAiConnected}
-                        onClick={() => setChatModel("provider:openai")}
+                        onClick={() => setChatModel("provider:openai-sol")}
                         title={
                           isOpenAiConnected
-                            ? "유료 ChatGPT(gpt-4o)로 답변"
+                            ? "유료 GPT-6.2 Sol로 답변"
                             : "서버 .env.local에 OPENAI_API_KEY 설정 필요"
                         }
                         className={`rounded-md px-2.5 py-1 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
@@ -1467,7 +1467,7 @@ export function ProjectDetailWorkspace({
                             : "text-zinc-400 hover:text-zinc-200"
                         }`}
                       >
-                        💎 유료 ChatGPT
+                        💎 유료 GPT-6
                       </button>
                     </div>
                   )}
@@ -1508,19 +1508,35 @@ export function ProjectDetailWorkspace({
                             🆓 3.1 Flash-Lite (무료 · 경량)
                           </option>
                           <option
-                            value="provider:openai"
+                            value="provider:openai-astra"
                             disabled={!isOpenAiConnected}
                             className="bg-[#101217]"
                           >
-                            💎 ChatGPT gpt-4o (유료{" "}
+                            💎 GPT-6.3 Astra (최상위{" "}
                             {isOpenAiConnected ? "연결됨" : "키 미연결"})
                           </option>
                           <option
-                            value="provider:openai-mini"
+                            value="provider:openai-sol"
                             disabled={!isOpenAiConnected}
                             className="bg-[#101217]"
                           >
-                            💎 ChatGPT gpt-4o-mini (유료 가성비{" "}
+                            💎 GPT-6.2 Sol (밸런스 추천{" "}
+                            {isOpenAiConnected ? "연결됨" : "키 미연결"})
+                          </option>
+                          <option
+                            value="provider:openai-terra"
+                            disabled={!isOpenAiConnected}
+                            className="bg-[#101217]"
+                          >
+                            💎 GPT-6.1 Terra (시각·작문{" "}
+                            {isOpenAiConnected ? "연결됨" : "키 미연결"})
+                          </option>
+                          <option
+                            value="provider:openai-luna"
+                            disabled={!isOpenAiConnected}
+                            className="bg-[#101217]"
+                          >
+                            💎 GPT-6 Luna (초고속 가성비{" "}
                             {isOpenAiConnected ? "연결됨" : "키 미연결"})
                           </option>
                         </>
@@ -1652,10 +1668,10 @@ export function ProjectDetailWorkspace({
                         <button
                           type="button"
                           disabled={isGeneratingApp || !isOpenAiConnected}
-                          onClick={() => setAppModel("provider:openai")}
+                          onClick={() => setAppModel("provider:openai-astra")}
                           title={
                             isOpenAiConnected
-                              ? "유료 ChatGPT(gpt-4o)로 레이어드 앱 코드 생성"
+                              ? "유료 GPT-6.3 Astra로 레이어드 앱 코드 생성"
                               : "서버 .env.local에 OPENAI_API_KEY 설정 필요"
                           }
                           className={`rounded-md px-2.5 py-1 font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
@@ -1664,7 +1680,7 @@ export function ProjectDetailWorkspace({
                               : "text-zinc-400 hover:text-zinc-200"
                           }`}
                         >
-                          💎 유료 (ChatGPT)
+                          💎 유료 (GPT-6.3 Astra)
                         </button>
                       </div>
                     )}
@@ -1692,19 +1708,35 @@ export function ProjectDetailWorkspace({
                               🆓 Gemini 4 Hydrogen High (무료 최상위 · 429 폴백)
                             </option>
                             <option
-                              value="provider:openai"
+                              value="provider:openai-astra"
                               disabled={!isOpenAiConnected}
                               className="bg-[#101217]"
                             >
-                              💎 ChatGPT gpt-4o (유료{" "}
+                              💎 GPT-6.3 Astra (코딩 최상위{" "}
                               {isOpenAiConnected ? "연결됨" : "API 키 미연결"})
                             </option>
                             <option
-                              value="provider:openai-mini"
+                              value="provider:openai-sol"
                               disabled={!isOpenAiConnected}
                               className="bg-[#101217]"
                             >
-                              💎 ChatGPT gpt-4o-mini (유료 가성비{" "}
+                              💎 GPT-6.2 Sol (밸런스{" "}
+                              {isOpenAiConnected ? "연결됨" : "API 키 미연결"})
+                            </option>
+                            <option
+                              value="provider:openai-terra"
+                              disabled={!isOpenAiConnected}
+                              className="bg-[#101217]"
+                            >
+                              💎 GPT-6.1 Terra (경량{" "}
+                              {isOpenAiConnected ? "연결됨" : "API 키 미연결"})
+                            </option>
+                            <option
+                              value="provider:openai-luna"
+                              disabled={!isOpenAiConnected}
+                              className="bg-[#101217]"
+                            >
+                              💎 GPT-6 Luna (초고속{" "}
                               {isOpenAiConnected ? "연결됨" : "API 키 미연결"})
                             </option>
                             <option

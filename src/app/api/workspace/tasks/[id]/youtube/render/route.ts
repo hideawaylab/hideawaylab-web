@@ -9,6 +9,7 @@ import {
   getYoutubeDraft,
   getYoutubeRenderJob,
   getYoutubeVideo,
+  normalizeYoutubeVoiceId,
   recordGuestUsage,
   upsertYoutubeDraft,
   type YoutubeAspectRatio,
@@ -16,11 +17,11 @@ import {
   type YoutubeEditableScene,
   type YoutubeSeoPack,
   type YoutubeSubtitleStyleConfig,
+  type YoutubeVoiceId,
 } from "@/lib/db";
 import {
   checkYoutubeRenderEnv,
   startYoutubeRenderJob,
-  type YoutubeVoiceChoice,
 } from "@/lib/youtube-studio";
 
 interface RouteContext {
@@ -139,10 +140,11 @@ export async function POST(request: Request, context: RouteContext) {
     if (Array.isArray(payload.scenes) && payload.scenes.length > 0) {
       const aspectRatio: YoutubeAspectRatio =
         payload.aspectRatio === "9:16" ? "9:16" : "16:9";
-      const voice: YoutubeVoiceChoice =
-        payload.voice === "male" || payload.voice === "none"
-          ? payload.voice
-          : "female";
+      const parsedVoice = normalizeYoutubeVoiceId(payload.voice);
+      const voice: YoutubeVoiceId =
+        actor.kind === "guest" && parsedVoice.startsWith("openai:")
+          ? "female"
+          : parsedVoice;
       draft = upsertYoutubeDraft({
         taskId: id,
         aspectRatio,
@@ -190,6 +192,11 @@ export async function POST(request: Request, context: RouteContext) {
             s.motion === "static"
               ? s.motion
               : "zoom-in",
+          voiceRecordingFile:
+            typeof s.voiceRecordingFile === "string" &&
+            s.voiceRecordingFile.trim()
+              ? s.voiceRecordingFile.trim()
+              : null,
         })),
         modelUsed: draft?.modelUsed ?? "Studio Pro v2",
       });

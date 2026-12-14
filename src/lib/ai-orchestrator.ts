@@ -62,6 +62,10 @@ export const ALLOWED_LEADER_MODELS: readonly LeaderModelId[] = [
   "gemini-4-neon",
   "provider:openai",
   "provider:openai-mini",
+  "provider:openai-astra",
+  "provider:openai-sol",
+  "provider:openai-terra",
+  "provider:openai-luna",
 ] as const;
 
 export const ALLOWED_WORKER_MODELS: readonly WorkerModelId[] = [
@@ -70,6 +74,10 @@ export const ALLOWED_WORKER_MODELS: readonly WorkerModelId[] = [
   "gemini-4-hydrogen",
   "provider:openai",
   "provider:openai-mini",
+  "provider:openai-astra",
+  "provider:openai-sol",
+  "provider:openai-terra",
+  "provider:openai-luna",
 ] as const;
 
 export const ALLOWED_MODES: readonly TaskMode[] = ["fast", "deep"] as const;
@@ -104,6 +112,10 @@ export const ALLOWED_APP_BUILDER_MODELS: readonly string[] = [
   "provider:anthropic",
   "provider:openai",
   "provider:openai-mini",
+  "provider:openai-astra",
+  "provider:openai-sol",
+  "provider:openai-terra",
+  "provider:openai-luna",
   "provider:openrouter",
 ] as const;
 

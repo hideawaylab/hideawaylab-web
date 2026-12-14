@@ -6,6 +6,7 @@ import {
   getGuestDailyUsage,
   getTaskWithLogs,
   getYoutubeDraft,
+  normalizeYoutubeVoiceId,
   recordGuestUsage,
   upsertYoutubeDraft,
   type YoutubeAspectRatio,
@@ -13,6 +14,7 @@ import {
   type YoutubeEditableScene,
   type YoutubeSeoPack,
   type YoutubeSubtitleStyleConfig,
+  type YoutubeVoiceId,
 } from "@/lib/db";
 import {
   ALLOWED_LEADER_MODELS,
@@ -23,7 +25,6 @@ import { isProviderConfigured } from "@/lib/ai-providers";
 import {
   generateYoutubeDraftWithAi,
   rewriteYoutubeSceneWithAi,
-  type YoutubeVoiceChoice,
 } from "@/lib/youtube-studio";
 
 interface RouteContext {
@@ -134,10 +135,9 @@ export async function POST(request: Request, context: RouteContext) {
 
     const aspectRatio: YoutubeAspectRatio =
       payload.aspectRatio === "9:16" ? "9:16" : "16:9";
-    const voice: YoutubeVoiceChoice =
-      payload.voice === "male" || payload.voice === "none"
-        ? payload.voice
-        : "female";
+    const parsedVoice = normalizeYoutubeVoiceId(payload.voice);
+    const voice: YoutubeVoiceId =
+      isGuest && parsedVoice.startsWith("openai:") ? "female" : parsedVoice;
     const prompt = String(payload.prompt ?? "").trim().slice(0, 1500);
 
     if (actor.kind === "guest") {
@@ -209,12 +209,13 @@ export async function PUT(request: Request, context: RouteContext) {
         ? "16:9"
         : existing?.aspectRatio ?? "16:9";
 
-  const voice: YoutubeVoiceChoice =
-    payload.voice === "male" ||
-    payload.voice === "female" ||
-    payload.voice === "none"
-      ? payload.voice
+  const isGuestPut = actor.kind === "guest";
+  const rawVoice =
+    payload.voice !== undefined
+      ? normalizeYoutubeVoiceId(payload.voice)
       : existing?.voice ?? "female";
+  const voice: YoutubeVoiceId =
+    isGuestPut && rawVoice.startsWith("openai:") ? "female" : rawVoice;
 
   const audioMix: YoutubeAudioMixConfig = {
     ...DEFAULT_YOUTUBE_AUDIO_MIX,
@@ -301,6 +302,11 @@ export async function PUT(request: Request, context: RouteContext) {
             s.motion === "static"
               ? s.motion
               : "zoom-in",
+          voiceRecordingFile:
+            typeof s.voiceRecordingFile === "string" &&
+            s.voiceRecordingFile.trim()
+              ? s.voiceRecordingFile.trim()
+              : null,
         }))
     : existing?.scenes ?? [];
 

@@ -210,8 +210,8 @@ export function WorkspaceDashboard({
 
   function handleSelectPaidChatGptTier() {
     if (!isOpenAiConnected) return;
-    setLeaderModel("provider:openai");
-    setWorkerModel("provider:openai-mini");
+    setLeaderModel("provider:openai-astra");
+    setWorkerModel("provider:openai-sol");
     setCrossCheckEnabled(true);
   }
 
@@ -617,7 +617,7 @@ export function WorkspaceDashboard({
                     onClick={handleSelectPaidChatGptTier}
                     title={
                       isOpenAiConnected
-                        ? "유료 OpenAI ChatGPT API(gpt-4o / gpt-4o-mini)로 실행하고 Gemini와 교차 검증합니다."
+                        ? "최신 유료 OpenAI GPT-6 (6.3 Astra / 6.2 Sol)로 실행하고 Gemini와 교차 검증합니다."
                         : "오라클 서버 .env.local에 OPENAI_API_KEY를 설정하고 재시작하면 활성화됩니다."
                     }
                     className={`rounded-md px-3 py-1 font-semibold transition disabled:cursor-not-allowed disabled:opacity-45 ${
@@ -626,7 +626,7 @@ export function WorkspaceDashboard({
                         : "text-zinc-400 hover:text-zinc-200"
                     }`}
                   >
-                    💎 유료 버전 (ChatGPT API
+                    💎 유료 버전 (GPT-6 API
                     {isOpenAiConnected ? "" : " · 미연결"})
                   </button>
                 </div>
@@ -637,7 +637,7 @@ export function WorkspaceDashboard({
                 }`}
               >
                 {isPaidModeSelected
-                  ? "유료 과금 활성 · ChatGPT(gpt-4o/mini) + Gemini 크로스체크 (CEO 전용 · 게스트 차단)"
+                  ? "유료 과금 활성 · GPT-6.3 Astra / 6.2 Sol + Gemini 크로스체크 (CEO 전용 · 게스트 차단)"
                   : "0원 무료 모드 · 유료 OpenAI 호출 완전 차단 (게스트는 항상 무료 버전 고정)"}
               </span>
             </div>
@@ -772,19 +772,35 @@ export function WorkspaceDashboard({
                         🆓 3.1 Flash-Lite (무료 · 경량)
                       </option>
                       <option
-                        value="provider:openai"
+                        value="provider:openai-astra"
                         disabled={!isOpenAiConnected}
                         className="bg-[#101217]"
                       >
-                        💎 ChatGPT gpt-4o (유료{" "}
+                        💎 GPT-6.3 Astra (최상위 플래그십{" "}
                         {isOpenAiConnected ? "연결됨" : "키 미연결"})
                       </option>
                       <option
-                        value="provider:openai-mini"
+                        value="provider:openai-sol"
                         disabled={!isOpenAiConnected}
                         className="bg-[#101217]"
                       >
-                        💎 ChatGPT gpt-4o-mini (유료 가성비{" "}
+                        💎 GPT-6.2 Sol (밸런스 최강{" "}
+                        {isOpenAiConnected ? "연결됨" : "키 미연결"})
+                      </option>
+                      <option
+                        value="provider:openai-terra"
+                        disabled={!isOpenAiConnected}
+                        className="bg-[#101217]"
+                      >
+                        💎 GPT-6.1 Terra (시각·작문 특화{" "}
+                        {isOpenAiConnected ? "연결됨" : "키 미연결"})
+                      </option>
+                      <option
+                        value="provider:openai-luna"
+                        disabled={!isOpenAiConnected}
+                        className="bg-[#101217]"
+                      >
+                        💎 GPT-6 Luna (초고속 가성비{" "}
                         {isOpenAiConnected ? "연결됨" : "키 미연결"})
                       </option>
                       <option value="gemini-4-neon" className="bg-[#101217]">
@@ -857,19 +873,35 @@ export function WorkspaceDashboard({
                         🆓 Hydrogen (무료 상향 · 폴백)
                       </option>
                       <option
-                        value="provider:openai-mini"
+                        value="provider:openai-sol"
                         disabled={!isOpenAiConnected}
                         className="bg-[#101217]"
                       >
-                        💎 ChatGPT gpt-4o-mini (유료 가성비{" "}
+                        💎 GPT-6.2 Sol (밸런스 추천{" "}
                         {isOpenAiConnected ? "연결됨" : "키 미연결"})
                       </option>
                       <option
-                        value="provider:openai"
+                        value="provider:openai-terra"
                         disabled={!isOpenAiConnected}
                         className="bg-[#101217]"
                       >
-                        💎 ChatGPT gpt-4o (유료 최상위{" "}
+                        💎 GPT-6.1 Terra (시각·작문 가성비{" "}
+                        {isOpenAiConnected ? "연결됨" : "키 미연결"})
+                      </option>
+                      <option
+                        value="provider:openai-luna"
+                        disabled={!isOpenAiConnected}
+                        className="bg-[#101217]"
+                      >
+                        💎 GPT-6 Luna (초고속 경제형{" "}
+                        {isOpenAiConnected ? "연결됨" : "키 미연결"})
+                      </option>
+                      <option
+                        value="provider:openai-astra"
+                        disabled={!isOpenAiConnected}
+                        className="bg-[#101217]"
+                      >
+                        💎 GPT-6.3 Astra (최상위{" "}
                         {isOpenAiConnected ? "연결됨" : "키 미연결"})
                       </option>
                     </>
