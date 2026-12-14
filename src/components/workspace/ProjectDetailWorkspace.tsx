@@ -12,6 +12,7 @@ import {
   Calculator,
   Check,
   CheckCircle2,
+  Clapperboard,
   Code2,
   Copy,
   Download,
@@ -39,15 +40,18 @@ import {
 import { BrandMark } from "@/components/Navbar";
 import { logoutAction } from "@/app/workspace/actions";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { YoutubeStudioPanel } from "./YoutubeStudioPanel";
 import { SandboxedAppFrame } from "@/components/apps/SandboxedAppFrame";
 import { stripSandboxedShim } from "@/lib/app-html";
 import type { ProviderStatusInfo } from "@/lib/ai-providers";
+import type { YoutubeRenderEnvironment } from "@/lib/youtube-studio";
 import type {
   AgentRoleName,
   GeneratedAppRecord,
   GuestQuotaStatus,
   ProjectMessageRecord,
   WorkspaceTaskRecord,
+  YoutubeVideoRecord,
 } from "@/lib/db";
 
 const FOLLOWUP_ROLES: readonly AgentRoleName[] = [
@@ -79,6 +83,8 @@ interface ProjectDetailWorkspaceProps {
   initialTask: WorkspaceTaskRecord;
   initialMessages: ProjectMessageRecord[];
   initialApps: GeneratedAppRecord[];
+  initialVideos?: YoutubeVideoRecord[];
+  youtubeRenderEnv?: YoutubeRenderEnvironment | null;
   hasGeminiApiKey: boolean;
   onBackToList?: () => void;
 }
@@ -91,6 +97,8 @@ export function ProjectDetailWorkspace({
   initialTask,
   initialMessages,
   initialApps,
+  initialVideos = [],
+  youtubeRenderEnv = null,
   hasGeminiApiKey,
   onBackToList,
 }: ProjectDetailWorkspaceProps) {
@@ -118,8 +126,8 @@ export function ProjectDetailWorkspace({
   );
 
   const [activeTab, setActiveTab] = useState<
-    "report" | "chat" | "app" | "finance" | "logs"
-  >("report");
+    "report" | "chat" | "app" | "youtube" | "finance" | "logs"
+  >(initialTask.projectType === "youtube" ? "youtube" : "report");
 
   // Follow-up chat state
   const [chatInput, setChatInput] = useState("");
@@ -979,6 +987,22 @@ export function ProjectDetailWorkspace({
               <span>
                 앱 생성 · 라이브 프리뷰
                 {apps.length > 0 ? ` (${apps[0].versionLabel})` : ""}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("youtube")}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-medium transition ${
+                activeTab === "youtube"
+                  ? "bg-rose-500/20 text-rose-200"
+                  : "text-zinc-400 hover:bg-white/5 hover:text-zinc-200"
+              }`}
+            >
+              <Clapperboard className="h-3.5 w-3.5" />
+              <span>
+                유튜브 영상 제작 스튜디오
+                {initialVideos.length > 0 ? ` (v${initialVideos[0].version})` : ""}
               </span>
             </button>
 
@@ -1948,7 +1972,19 @@ export function ProjectDetailWorkspace({
             </div>
           )}
 
-          {/* TAB 4: Zero-Cost Pilot Finance Analysis */}
+          {/* TAB 4: YouTube Video Production Studio */}
+          {activeTab === "youtube" && (
+            <YoutubeStudioPanel
+              taskId={task.id}
+              isAuthenticated={isAuthenticated}
+              isGuest={isGuest}
+              hasGeminiApiKey={hasGeminiApiKey}
+              initialVideos={initialVideos}
+              initialRenderEnv={youtubeRenderEnv}
+            />
+          )}
+
+          {/* TAB 5: Zero-Cost Pilot Finance Analysis */}
           {activeTab === "finance" && (
             <div className="mt-5 rounded-xl border border-cyan-400/20 bg-cyan-950/15 p-6">
               <div className="mb-3 flex items-center gap-2 text-xs font-semibold text-cyan-300">

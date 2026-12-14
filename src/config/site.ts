@@ -166,23 +166,23 @@ export const siteConfig = {
     {
       phase: "Phase B",
       title: "멀티 AI 3사 크로스체크 조직",
-      status: "진행 중",
+      status: "완료",
       detail:
-        "Gemini · ChatGPT · Claude(및 무료 멀티 모델) 어댑터 통합, 팀원 간 상호 크로스체크 토론 및 최상위 모델 지원",
+        "Gemini High · ChatGPT · Claude · OpenRouter(무료 이종 모델) 어댑터 통합 및 팀원 간 상호 크로스체크 토론 가동",
     },
     {
       phase: "Phase C",
       title: "레이어드 앱 빌더 & 자동 QA 검수 게이트",
-      status: "예정",
+      status: "완료",
       detail:
-        "기능별 독립 레이어 분리 코딩(기존 기능 무손상)과 문법·실행·반영 자동 검증 통과 시에만 리비전 공개",
+        "기능별 독립 레이어 분리 코딩(기존 레이어 원본 잠금 보존)과 V8 문법·실행·반영 자동 검증 통과 시에만 리비전 공개",
     },
     {
       phase: "Phase D",
       title: "유튜브 자동 영상 합성(ffmpeg) 파이프라인",
-      status: "예정",
+      status: "완료",
       detail:
-        "사진·영상 업로드 → AI 대본/자막/음성(TTS) → 오라클 서버 ffmpeg 기반 16:9 · 9:16 쇼츠 MP4 자동 렌더링 및 다운로드",
+        "사진·영상 업로드 → 멀티모달 AI 대본/자막/무료 음성(TTS) → 오라클 서버 ffmpeg 기반 16:9 · 9:16 쇼츠 MP4 자동 렌더링 및 다운로드",
     },
   ],
 };

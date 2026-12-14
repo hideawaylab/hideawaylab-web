@@ -143,10 +143,51 @@ export interface WorkspaceTaskRecord {
   appVersionCount?: number;
 }
 
+export type YoutubeAspectRatio = "9:16" | "16:9";
+
+export interface YoutubeScenePlan {
+  sceneIndex: number;
+  mediaIndex: number;
+  mediaName: string;
+  mediaKind: "image" | "video";
+  durationSec: number;
+  startSec: number;
+  endSec: number;
+  narration: string;
+  subtitle: string;
+  motion: "zoom-in" | "zoom-out" | "pan-left" | "pan-right" | "static";
+}
+
+export interface YoutubeSeoPack {
+  videoTitle: string;
+  description: string;
+  tags: string[];
+  thumbnailCopy: string;
+}
+
+export interface YoutubeVideoRecord {
+  id: number;
+  taskId: string;
+  version: number;
+  title: string;
+  aspectRatio: YoutubeAspectRatio;
+  status: "ready" | "error";
+  durationSec: number;
+  fileName: string;
+  srtContent: string;
+  scenes: YoutubeScenePlan[];
+  seo: YoutubeSeoPack;
+  hasAudio: boolean;
+  modelUsed: string;
+  errorMessage: string | null;
+  createdAt: string;
+}
+
 export interface ProjectDetailBundle {
   task: WorkspaceTaskRecord;
   messages: ProjectMessageRecord[];
   apps: GeneratedAppRecord[];
+  videos: YoutubeVideoRecord[];
 }
 
 interface RawTaskRow {
@@ -219,6 +260,24 @@ interface RawAppRow {
   model_used: string;
   created_at: string;
   updated_at: string;
+}
+
+interface RawYoutubeVideoRow {
+  id: number;
+  task_id: string;
+  version: number;
+  title: string;
+  aspect_ratio: string;
+  status: string;
+  duration_sec: number;
+  file_name: string;
+  srt_content: string;
+  scenes_json: string;
+  seo_json: string;
+  has_audio: number;
+  model_used: string | null;
+  error_message: string | null;
+  created_at: string;
 }
 
 let dbInstance: DatabaseSync | null = null;
@@ -334,10 +393,30 @@ function getDb(): DatabaseSync {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS youtube_videos (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      aspect_ratio TEXT NOT NULL DEFAULT '9:16',
+      status TEXT NOT NULL DEFAULT 'ready',
+      duration_sec REAL NOT NULL DEFAULT 0,
+      file_name TEXT NOT NULL,
+      srt_content TEXT NOT NULL,
+      scenes_json TEXT NOT NULL,
+      seo_json TEXT NOT NULL,
+      has_audio INTEGER NOT NULL DEFAULT 0,
+      model_used TEXT,
+      error_message TEXT,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+    );
+
     CREATE INDEX IF NOT EXISTS idx_agent_logs_task_id ON agent_logs(task_id);
     CREATE INDEX IF NOT EXISTS idx_project_messages_task_id ON project_messages(task_id);
     CREATE INDEX IF NOT EXISTS idx_generated_apps_task_id ON generated_apps(task_id);
     CREATE INDEX IF NOT EXISTS idx_generated_apps_slug ON generated_apps(slug);
+    CREATE INDEX IF NOT EXISTS idx_youtube_videos_task_id ON youtube_videos(task_id);
     CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_guest_usage_date_session ON guest_usage(usage_date, session_id);
     CREATE INDEX IF NOT EXISTS idx_guest_usage_date_ip ON guest_usage(usage_date, ip_hash);
@@ -777,6 +856,33 @@ export function getTaskWithLogs(id: string): WorkspaceTaskRecord | null {
   });
 }
 
+function mapYoutubeVideoRow(row: RawYoutubeVideoRow): YoutubeVideoRecord {
+  const scenes = parseJsonObject<YoutubeScenePlan[]>(row.scenes_json);
+  const seo = parseJsonObject<YoutubeSeoPack>(row.seo_json);
+  return {
+    id: row.id,
+    taskId: row.task_id,
+    version: row.version,
+    title: row.title,
+    aspectRatio: row.aspect_ratio === "16:9" ? "16:9" : "9:16",
+    status: row.status === "error" ? "error" : "ready",
+    durationSec: Number(row.duration_sec) || 0,
+    fileName: row.file_name,
+    srtContent: row.srt_content,
+    scenes: Array.isArray(scenes) ? scenes : [],
+    seo: seo ?? {
+      videoTitle: row.title,
+      description: "",
+      tags: [],
+      thumbnailCopy: "",
+    },
+    hasAudio: row.has_audio === 1,
+    modelUsed: row.model_used ?? "gemini",
+    errorMessage: row.error_message ?? null,
+    createdAt: row.created_at,
+  };
+}
+
 export function getProjectDetail(id: string): ProjectDetailBundle | null {
   const task = getTaskWithLogs(id);
   if (!task) {
@@ -794,11 +900,96 @@ export function getProjectDetail(id: string): ProjectDetailBundle | null {
     )
     .all(id) as unknown as RawAppRow[];
 
+  const videoRows = db
+    .prepare(
+      "SELECT * FROM youtube_videos WHERE task_id = ? ORDER BY id DESC"
+    )
+    .all(id) as unknown as RawYoutubeVideoRow[];
+
   return {
     task,
     messages: msgRows.map(mapMessageRow),
     apps: appRows.map(mapAppRow),
+    videos: videoRows.map(mapYoutubeVideoRow),
   };
+}
+
+export function listYoutubeVideos(taskId: string): YoutubeVideoRecord[] {
+  const db = getDb();
+  const rows = db
+    .prepare("SELECT * FROM youtube_videos WHERE task_id = ? ORDER BY id DESC")
+    .all(taskId) as unknown as RawYoutubeVideoRow[];
+  return rows.map(mapYoutubeVideoRow);
+}
+
+export function getYoutubeVideo(
+  videoId: number,
+  taskId: string
+): YoutubeVideoRecord | null {
+  const db = getDb();
+  const row = db
+    .prepare("SELECT * FROM youtube_videos WHERE id = ? AND task_id = ?")
+    .get(videoId, taskId) as unknown as RawYoutubeVideoRow | undefined;
+  return row ? mapYoutubeVideoRow(row) : null;
+}
+
+export function createYoutubeVideoRecord(params: {
+  taskId: string;
+  title: string;
+  aspectRatio: YoutubeAspectRatio;
+  status: "ready" | "error";
+  durationSec: number;
+  fileName: string;
+  srtContent: string;
+  scenes: YoutubeScenePlan[];
+  seo: YoutubeSeoPack;
+  hasAudio: boolean;
+  modelUsed: string;
+  errorMessage?: string | null;
+}): YoutubeVideoRecord {
+  const db = getDb();
+  const now = new Date().toISOString();
+  const prev = db
+    .prepare(
+      "SELECT version FROM youtube_videos WHERE task_id = ? ORDER BY id DESC LIMIT 1"
+    )
+    .get(params.taskId) as { version: number } | undefined;
+  const nextVersion = (prev?.version ?? 0) + 1;
+
+  const result = db
+    .prepare(
+      `INSERT INTO youtube_videos (
+        task_id, version, title, aspect_ratio, status, duration_sec,
+        file_name, srt_content, scenes_json, seo_json, has_audio,
+        model_used, error_message, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      params.taskId,
+      nextVersion,
+      params.title,
+      params.aspectRatio,
+      params.status,
+      params.durationSec,
+      params.fileName,
+      params.srtContent,
+      JSON.stringify(params.scenes),
+      JSON.stringify(params.seo),
+      params.hasAudio ? 1 : 0,
+      params.modelUsed,
+      params.errorMessage ?? null,
+      now
+    );
+
+  db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(
+    now,
+    params.taskId
+  );
+
+  const inserted = db
+    .prepare("SELECT * FROM youtube_videos WHERE id = ?")
+    .get(Number(result.lastInsertRowid)) as unknown as RawYoutubeVideoRow;
+  return mapYoutubeVideoRow(inserted);
 }
 
 export function createTask(params: {

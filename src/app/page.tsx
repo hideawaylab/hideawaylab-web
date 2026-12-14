@@ -175,8 +175,8 @@ export default function HomePage() {
                       <Clapperboard className="h-3.5 w-3.5" />
                       PIPELINE 02 · YOUTUBE STUDIO
                     </span>
-                    <span className="rounded-full border border-amber-400/30 bg-amber-500/15 px-2.5 py-0.5 text-[11px] text-amber-200">
-                      기획·대본 가동 / MP4 합성 준비 중
+                    <span className="rounded-full border border-rose-400/30 bg-rose-500/15 px-2.5 py-0.5 text-[11px] text-rose-200">
+                      라이브 가동 중
                     </span>
                   </div>
 
