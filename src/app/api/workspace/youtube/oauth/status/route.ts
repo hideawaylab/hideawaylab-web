@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { getWorkspaceActor } from "@/lib/auth";
 import { clearYoutubeOAuthToken, getYoutubeOAuthToken } from "@/lib/db";
 import {
+  getPublicOriginFromRequest,
   getYoutubeRedirectUri,
   isYoutubeOAuthEnvConfigured,
 } from "@/lib/youtube-upload";
@@ -17,7 +18,7 @@ export async function GET(request: Request) {
     });
   }
 
-  const origin = new URL(request.url).origin;
+  const origin = getPublicOriginFromRequest(request);
   const envConfigured = isYoutubeOAuthEnvConfigured();
   const token = getYoutubeOAuthToken();
 

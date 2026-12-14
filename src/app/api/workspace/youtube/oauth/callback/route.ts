@@ -3,15 +3,17 @@ import { NextResponse } from "next/server";
 import { getWorkspaceActor } from "@/lib/auth";
 import {
   exchangeYoutubeOAuthCode,
+  getPublicOriginFromRequest,
   getYoutubeRedirectUri,
 } from "@/lib/youtube-upload";
 
 export async function GET(request: Request) {
   const actor = await getWorkspaceActor();
   const url = new URL(request.url);
+  const publicOrigin = getPublicOriginFromRequest(request);
 
   if (!actor || actor.kind !== "ceo") {
-    return NextResponse.redirect(new URL("/workspace", url.origin));
+    return NextResponse.redirect(new URL("/workspace", publicOrigin));
   }
 
   const code = url.searchParams.get("code");
@@ -38,7 +40,7 @@ export async function GET(request: Request) {
     }
   }
 
-  const targetUrl = new URL(returnTo, url.origin);
+  const targetUrl = new URL(returnTo, publicOrigin);
 
   if (oauthError) {
     targetUrl.searchParams.set("yt_error", oauthError);
@@ -55,7 +57,7 @@ export async function GET(request: Request) {
   }
 
   try {
-    const redirectUri = getYoutubeRedirectUri(url.origin);
+    const redirectUri = getYoutubeRedirectUri(publicOrigin);
     await exchangeYoutubeOAuthCode({ code, redirectUri });
     targetUrl.searchParams.set("yt_connected", "1");
   } catch (err) {

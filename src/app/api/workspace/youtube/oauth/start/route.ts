@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { getWorkspaceActor } from "@/lib/auth";
 import {
   buildYoutubeOAuthAuthorizeUrl,
+  getPublicOriginFromRequest,
   getYoutubeRedirectUri,
   isYoutubeOAuthEnvConfigured,
 } from "@/lib/youtube-upload";
@@ -27,10 +28,11 @@ export async function GET(request: Request) {
   }
 
   const url = new URL(request.url);
+  const publicOrigin = getPublicOriginFromRequest(request);
   const returnTo = url.searchParams.get("returnTo") || "/workspace";
   const safeReturnTo = returnTo.startsWith("/") ? returnTo : "/workspace";
   const state = crypto.randomBytes(16).toString("hex");
-  const redirectUri = getYoutubeRedirectUri(url.origin);
+  const redirectUri = getYoutubeRedirectUri(publicOrigin);
 
   const authUrl = buildYoutubeOAuthAuthorizeUrl({ state, redirectUri });
 
@@ -41,7 +43,7 @@ export async function GET(request: Request) {
     {
       httpOnly: true,
       sameSite: "lax",
-      secure: url.protocol === "https:",
+      secure: publicOrigin.startsWith("https://"),
       maxAge: 600,
       path: "/",
     }

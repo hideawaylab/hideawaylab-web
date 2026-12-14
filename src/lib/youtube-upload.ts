@@ -19,10 +19,53 @@ export function isYoutubeOAuthEnvConfigured(): boolean {
   );
 }
 
+export function getPublicOriginFromRequest(request: Request): string {
+  const configuredRedirect = process.env.YOUTUBE_REDIRECT_URI?.trim();
+  if (configuredRedirect) {
+    try {
+      return new URL(configuredRedirect).origin;
+    } catch {
+      // Ignore invalid env URL
+    }
+  }
+
+  const forwardedHost =
+    request.headers.get("x-forwarded-host")?.split(",")[0]?.trim() ||
+    request.headers.get("host")?.split(",")[0]?.trim() ||
+    "";
+  const forwardedProto =
+    request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() || "https";
+
+  if (
+    forwardedHost &&
+    !forwardedHost.startsWith("localhost") &&
+    !forwardedHost.startsWith("127.0.0.1")
+  ) {
+    return `${forwardedProto}://${forwardedHost}`;
+  }
+
+  const url = new URL(request.url);
+  if (
+    url.hostname !== "localhost" &&
+    url.hostname !== "127.0.0.1" &&
+    url.hostname !== "0.0.0.0"
+  ) {
+    return url.origin;
+  }
+
+  return "https://hideawaylab.kr";
+}
+
 export function getYoutubeRedirectUri(requestOrigin?: string): string {
   const configured = process.env.YOUTUBE_REDIRECT_URI?.trim();
   if (configured) return configured;
-  const base = (requestOrigin || "https://hideawaylab.kr").replace(/\/$/, "");
+  const fallbackOrigin =
+    requestOrigin &&
+    !requestOrigin.includes("localhost") &&
+    !requestOrigin.includes("127.0.0.1")
+      ? requestOrigin
+      : "https://hideawaylab.kr";
+  const base = fallbackOrigin.replace(/\/$/, "");
   return `${base}/api/workspace/youtube/oauth/callback`;
 }
 
