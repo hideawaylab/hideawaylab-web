@@ -1,0 +1,337 @@
+import { execFile } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { GoogleGenAI } from "@google/genai";
+import { supportsGeminiThinkingLevel } from "./ai-providers";
+import {
+  PASSPORT_SPECS,
+  type PassportComplianceCheck,
+  type PassportInspectionReport,
+  type PassportSpecId,
+} from "./passport-specs";
+
+const execFileAsync = promisify(execFile);
+
+export interface PassportBgEnvironment {
+  rembgAvailable: boolean;
+  pythonCmd: string | null;
+  installHint: string;
+}
+
+const INSTALL_HINT =
+  'pip3 install --break-system-packages "rembg[cpu]" pillow';
+
+// Lightweight in-memory rate limiter per IP + action (1 hour rolling window)
+const rateBuckets = new Map<string, number[]>();
+
+export function checkPassportRateLimit(
+  ipRaw: string,
+  action: "remove_bg" | "inspect",
+  limitPerHour: number
+): { allowed: boolean; remaining: number } {
+  const ipHash = crypto
+    .createHash("sha256")
+    .update(ipRaw || "unknown")
+    .digest("hex")
+    .slice(0, 16);
+  const key = `${action}:${ipHash}`;
+  const now = Date.now();
+  const windowMs = 60 * 60 * 1000;
+  const recent = (rateBuckets.get(key) ?? []).filter((ts) => now - ts < windowMs);
+
+  if (recent.length >= limitPerHour) {
+    rateBuckets.set(key, recent);
+    return { allowed: false, remaining: 0 };
+  }
+
+  recent.push(now);
+  rateBuckets.set(key, recent);
+  return { allowed: true, remaining: Math.max(0, limitPerHour - recent.length) };
+}
+
+async function detectPythonWithRembg(): Promise<string | null> {
+  const candidates = process.platform === "win32" ? ["python", "py"] : ["python3", "python"];
+  for (const cmd of candidates) {
+    try {
+      await execFileAsync(cmd, ["-c", "import rembg, PIL"], { timeout: 6000 });
+      return cmd;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+export async function checkPassportBgEnv(): Promise<PassportBgEnvironment> {
+  const pythonCmd = await detectPythonWithRembg();
+  return {
+    rembgAvailable: Boolean(pythonCmd),
+    pythonCmd,
+    installHint: INSTALL_HINT,
+  };
+}
+
+/**
+ * Runs 0-cost local open-source portrait background removal (`rembg` + `u2net_human_seg`)
+ * on the Oracle ARM server and returns a transparent PNG buffer.
+ * Privacy guarantee: temporary files are deleted immediately inside `finally` (0-second retention).
+ */
+export async function removePortraitBackground(
+  imageBuffer: Buffer
+): Promise<{ pngBuffer: Buffer; modelUsed: string }> {
+  const pythonCmd = await detectPythonWithRembg();
+  if (!pythonCmd) {
+    throw new Error("REMBG_NOT_INSTALLED");
+  }
+
+  const jobId = `pp_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+  const tmpDir = os.tmpdir();
+  const inputPath = path.join(tmpDir, `${jobId}_in.img`);
+  const outputPath = path.join(tmpDir, `${jobId}_out.png`);
+
+  // Inline Python script: downscales huge 12MP phone photos to <= 1600px for crisp fast ARM cutout,
+  // applies portrait-specialized `u2net_human_seg` with alpha matting fallback, and writes transparent PNG.
+  const pyScript = [
+    "import io, sys",
+    "from PIL import Image, ImageOps",
+    "from rembg import remove, new_session",
+    "in_path, out_path = sys.argv[1], sys.argv[2]",
+    "img = Image.open(in_path)",
+    "img = ImageOps.exif_transpose(img).convert('RGB')",
+    "max_side = 1600",
+    "if max(img.size) > max_side:",
+    "    img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)",
+    "buf = io.BytesIO()",
+    "img.save(buf, format='PNG')",
+    "raw = buf.getvalue()",
+    "model_name = 'u2net_human_seg'",
+    "try:",
+    "    session = new_session('u2net_human_seg')",
+    "    out_bytes = remove(raw, session=session)",
+    "except Exception:",
+    "    model_name = 'u2net'",
+    "    out_bytes = remove(raw)",
+    "with open(out_path, 'wb') as f:",
+    "    f.write(out_bytes)",
+    "print(model_name)",
+  ].join("\n");
+
+  try {
+    fs.writeFileSync(inputPath, imageBuffer);
+    const { stdout } = await execFileAsync(
+      pythonCmd,
+      ["-c", pyScript, inputPath, outputPath],
+      { timeout: 90_000, maxBuffer: 4 * 1024 * 1024 }
+    );
+    if (!fs.existsSync(outputPath)) {
+      throw new Error("배경 제거 결과 이미지를 생성하지 못했습니다.");
+    }
+    const pngBuffer = fs.readFileSync(outputPath);
+    const modelUsed = stdout.trim() || "rembg (u2net_human_seg)";
+    return { pngBuffer, modelUsed };
+  } finally {
+    // Zero-retention privacy cleanup
+    for (const p of [inputPath, outputPath]) {
+      try {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  }
+}
+
+interface RawInspectionJson {
+  overallVerdict?: string;
+  score?: number;
+  summary?: string;
+  checks?: Array<{
+    id?: string;
+    label?: string;
+    status?: string;
+    detail?: string;
+  }>;
+  retakeTips?: string[];
+}
+
+function parseJsonSafe<T>(raw: string): T | null {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    const start = raw.indexOf("{");
+    const end = raw.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(raw.slice(start, end + 1)) as T;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+/**
+ * Inspects a composed passport/ID/visa photo against 7 official rejection criteria
+ * using Gemini Free Tier (store: false -> never stored on server).
+ */
+export async function inspectPassportPhotoWithAi(params: {
+  imageBase64: string;
+  mimeType: string;
+  specId: PassportSpecId;
+}): Promise<PassportInspectionReport> {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY가 서버에 설정되지 않았습니다.");
+  }
+
+  const spec = PASSPORT_SPECS[params.specId] ?? PASSPORT_SPECS["kr-passport"];
+  const ai = new GoogleGenAI({ apiKey });
+  const candidates = [
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+  ];
+
+  const systemInstruction = [
+    "당신은 대한민국 외교부 여권과 및 대사관 비자 심사 기준을 완벽히 숙지한 '여권·증명사진 규격 검수관 AI'입니다.",
+    `현재 검수 대상 규격: ${spec.label} (${spec.badge})`,
+    "첨부된 완성 사진을 실제로 눈으로 확인하고, 아래 7가지 항목을 객관적이고 엄격하게 JSON으로 판정하세요:",
+    "1. background (배경 균일성): 순백색(또는 반명함 허용 단색)인지, 그림자·얼룩·물체가 남아 있지 않은지",
+    "2. framing (머리 비율·구도): 정수리~턱 비율이 규격 범위 안이고 얼굴이 중앙·어깨가 수평인지",
+    "3. gazeAndPose (정면 응시·자세): 카메라 정면을 보고 고개가 기울어지거나 측면이 아닌지",
+    "4. expression (표정·입): 무표정이며 입을 다물고 치아가 보이지 않는지",
+    "5. eyesAndGlasses (눈·눈썹·안경): 머리카락이 눈/눈썹을 가리지 않고, 안경 빛반사·두꺼운 테가 없는지 (미국 비자는 안경 착용 시 무조건 fail)",
+    "6. clothing (의상·경계): 흰색 상의로 인해 흰 배경과 어깨 경계가 사라지지 않았는지, 모자/스카프 등 얼굴 가림 없는지",
+    "7. sharpness (선명도·조명): 초점이 선명하고 얼굴에 진한 그림자·과도한 보정이 없는지",
+    "",
+    "판정 규칙:",
+    "- 각 항목 status는 'pass'(통과), 'warn'(주의·보완 권장), 'fail'(반려 위험 높음) 중 하나",
+    "- fail이 1개 이상이면 overallVerdict는 'FAIL', warn이 2개 이상이면 'WARN', 그 외에는 'PASS'",
+    "- 모든 설명과 retakeTips는 친절하고 실용적인 한국어 존댓말로 작성하세요.",
+  ].join("\n");
+
+  const schema = {
+    type: "object",
+    properties: {
+      overallVerdict: { type: "string", enum: ["PASS", "WARN", "FAIL"] },
+      score: { type: "number" },
+      summary: { type: "string" },
+      checks: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            label: { type: "string" },
+            status: { type: "string", enum: ["pass", "warn", "fail"] },
+            detail: { type: "string" },
+          },
+          required: ["id", "label", "status", "detail"],
+        },
+      },
+      retakeTips: { type: "array", items: { type: "string" } },
+    },
+    required: ["overallVerdict", "score", "summary", "checks", "retakeTips"],
+  };
+
+  let outputText = "";
+  let modelUsed = candidates[0];
+  let lastErr: unknown;
+
+  for (const model of candidates) {
+    try {
+      const interaction = await ai.interactions.create({
+        model,
+        store: false,
+        system_instruction: systemInstruction,
+        input: [
+          {
+            type: "text",
+            text: `이 ${spec.label} 사진이 공식 제출 시 반려될 위험이 없는지 7가지 기준으로 꼼꼼히 검수해 주세요.`,
+          },
+          {
+            type: "image",
+            data: params.imageBase64,
+            mime_type: params.mimeType || "image/jpeg",
+          },
+        ],
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema,
+        },
+        generation_config: {
+          max_output_tokens: 1800,
+          ...(supportsGeminiThinkingLevel(model)
+            ? { thinking_level: "medium" }
+            : {}),
+        },
+      });
+      outputText = interaction.output_text?.trim() ?? "";
+      modelUsed = model;
+      break;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  if (!outputText && lastErr) {
+    throw lastErr;
+  }
+
+  const parsed = parseJsonSafe<RawInspectionJson>(outputText);
+  const rawChecks = Array.isArray(parsed?.checks) ? parsed.checks : [];
+
+  const checks: PassportComplianceCheck[] = rawChecks
+    .filter((c) => c && typeof c.label === "string")
+    .map((c, idx) => ({
+      id: typeof c.id === "string" && c.id ? c.id : `chk_${idx}`,
+      label: c.label!.trim(),
+      status:
+        c.status === "fail" || c.status === "warn" ? c.status : "pass",
+      detail:
+        typeof c.detail === "string" && c.detail.trim()
+          ? c.detail.trim()
+          : "정상 범위입니다.",
+    }));
+
+  const hasFail = checks.some((c) => c.status === "fail");
+  const warnCount = checks.filter((c) => c.status === "warn").length;
+
+  const overallVerdict: "PASS" | "WARN" | "FAIL" =
+    parsed?.overallVerdict === "FAIL" || hasFail
+      ? "FAIL"
+      : parsed?.overallVerdict === "WARN" || warnCount >= 2
+        ? "WARN"
+        : "PASS";
+
+  const score =
+    typeof parsed?.score === "number" && Number.isFinite(parsed.score)
+      ? Math.max(0, Math.min(100, Math.round(parsed.score)))
+      : overallVerdict === "PASS"
+        ? 92
+        : overallVerdict === "WARN"
+          ? 76
+          : 55;
+
+  return {
+    overallVerdict,
+    score,
+    summary:
+      parsed?.summary?.trim() ||
+      (overallVerdict === "PASS"
+        ? "외교부 공식 규격 주요 항목을 양호하게 충족합니다."
+        : "일부 반려 주의 항목을 확인하신 뒤 보정 또는 재촬영을 권장합니다."),
+    checks,
+    retakeTips: Array.isArray(parsed?.retakeTips)
+      ? parsed.retakeTips
+          .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+          .slice(0, 5)
+      : [],
+    modelUsed,
+  };
+}

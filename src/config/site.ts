@@ -49,14 +49,15 @@ export const siteConfig = {
       href: "/workspace",
     },
     {
-      id: "app-01",
+      id: "passport-studio",
       code: "APP · 01",
-      name: "Flagship Utility App",
-      tagline: "주력 자체 소프트웨어 · 앱 프로젝트 (기획 중)",
+      name: "Hideaway Passport Photo AI Studio",
+      tagline: "스마트폰 여권 · 증명 · 미국비자 사진 AI 스튜디오",
       description:
-        "하이드어웨이 랩의 6인 AI 협업 파이프라인을 실전 투입해 시장 조사·재무 검증·개발·런칭까지 완주하는 첫 번째 주력 앱 프로젝트입니다.",
-      status: "기획 예정",
-      tags: ["Web / Mobile", "AI Assistant", "Coming Soon"],
+        "스마트폰 촬영 한 번으로 AI 순백색 배경 제거, 외교부 7대 반려 항목 AI 검수, 정부24 300 DPI 온라인 파일 및 4×6 인화지 8장 배치까지 무료로 완성하는 하이드어웨이 랩의 첫 번째 상용급 웹앱입니다.",
+      status: "진행 중",
+      tags: ["PWA", "AI Cutout", "300 DPI", "4×6 Print Sheet"],
+      href: "/passport",
     },
     {
       id: "app-02",

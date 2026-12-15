@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { Clapperboard, History, Lock, Rocket } from "lucide-react";
+import { Camera, Clapperboard, History, Lock, Rocket } from "lucide-react";
 import { siteConfig } from "@/config/site";
 import { GuestStartButton } from "./GuestStartButton";
 
@@ -46,6 +46,13 @@ export function Navbar() {
         </Link>
 
         <nav className="hidden items-center gap-6 text-sm text-zinc-400 md:flex">
+          <Link
+            href="/passport"
+            className="inline-flex items-center gap-1.5 font-medium text-cyan-300 transition-colors hover:text-cyan-200"
+          >
+            <Camera className="h-3.5 w-3.5" />
+            <span>여권사진 AI</span>
+          </Link>
           <Link
             href="/workspace?pipeline=app"
             className="inline-flex items-center gap-1.5 transition-colors hover:text-emerald-300"

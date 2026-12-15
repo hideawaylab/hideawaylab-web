@@ -2,6 +2,7 @@ import Link from "next/link";
 import {
   ArrowRight,
   Bot,
+  Camera,
   CheckCircle2,
   Clapperboard,
   History,
@@ -224,6 +225,43 @@ export default function HomePage() {
                     label="게스트로 시작"
                     className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-400/35 bg-rose-500/15 px-4 py-2.5 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-60"
                   />
+                </div>
+              </div>
+            </div>
+
+            {/* Flagship Live Service Banner: Hideaway Passport Photo AI Studio */}
+            <div className="mt-6 overflow-hidden rounded-3xl border border-cyan-400/35 bg-gradient-to-r from-cyan-500/[0.11] via-[#0f141c] to-emerald-500/[0.08] p-6 shadow-xl shadow-black/40 sm:p-7">
+              <div className="flex flex-col justify-between gap-5 lg:flex-row lg:items-center">
+                <div className="max-w-2xl">
+                  <div className="inline-flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/40 bg-cyan-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-cyan-200">
+                      <Camera className="h-3.5 w-3.5" />
+                      FLAGSHIP WEB APP · LIVE
+                    </span>
+                    <span className="rounded-full border border-emerald-400/30 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-200">
+                      회원가입 없이 무료 · 서버 저장 0초
+                    </span>
+                  </div>
+                  <h2 className="mt-3 text-xl font-bold tracking-tight text-white sm:text-2xl">
+                    스마트폰 여권 · 증명사진 AI 스튜디오
+                  </h2>
+                  <p className="mt-1.5 break-keep text-xs leading-relaxed text-zinc-300 sm:text-sm">
+                    스마트폰 촬영 가이드, AI 순백색 배경 제거, 외교부 7대 반려 위험 AI 검수,
+                    정부24 온라인용 <strong className="text-cyan-200">300 DPI JPG</strong> 및{" "}
+                    <strong className="text-emerald-200">4×6 인화지 8장 배치</strong>까지
+                    사진관 없이 한 번에 완성하세요.
+                  </p>
+                </div>
+
+                <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+                  <Link
+                    href="/passport"
+                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-cyan-400 px-5 py-3 text-xs font-bold text-zinc-950 transition hover:bg-cyan-300 sm:text-sm"
+                  >
+                    <Camera className="h-4 w-4" />
+                    <span>여권사진 바로 만들기</span>
+                    <ArrowRight className="h-4 w-4" />
+                  </Link>
                 </div>
               </div>
             </div>
