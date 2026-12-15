@@ -9,6 +9,7 @@ import { supportsGeminiThinkingLevel } from "./ai-providers";
 import {
   PASSPORT_SPECS,
   type PassportComplianceCheck,
+  type PassportFaceLandmarks,
   type PassportInspectionReport,
   type PassportSpecId,
 } from "./passport-specs";
@@ -29,7 +30,7 @@ const rateBuckets = new Map<string, number[]>();
 
 export function checkPassportRateLimit(
   ipRaw: string,
-  action: "remove_bg" | "inspect",
+  action: "remove_bg" | "inspect" | "auto_frame",
   limitPerHour: number
 ): { allowed: boolean; remaining: number } {
   const ipHash = crypto
@@ -332,6 +333,140 @@ export async function inspectPassportPhotoWithAi(params: {
           .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
           .slice(0, 5)
       : [],
+    modelUsed,
+  };
+}
+
+interface RawFaceFrameJson {
+  detected?: boolean;
+  crownY?: number;
+  chinY?: number;
+  faceCenterX?: number;
+  leftEye?: { x?: number; y?: number };
+  rightEye?: { x?: number; y?: number };
+  confidence?: number;
+}
+
+function normalizeCoord01(val: unknown): number | null {
+  if (typeof val !== "number" || !Number.isFinite(val)) return null;
+  // Support either 0..1 or 0..1000 Gemini coordinate scales
+  const normalized = val > 1.5 ? val / 1000 : val;
+  return Math.max(0, Math.min(1, normalized));
+}
+
+/**
+ * Detects portrait face landmarks (crown top, chin bottom, center X, left/right eye)
+ * via Gemini Free Tier (store: false) to automatically frame, scale, and level passport photos.
+ */
+export async function detectPassportFaceFrameWithAi(params: {
+  imageBase64: string;
+  mimeType: string;
+}): Promise<PassportFaceLandmarks | null> {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    return null;
+  }
+
+  const ai = new GoogleGenAI({ apiKey });
+  const candidates = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-4-hydrogen",
+  ];
+
+  const systemInstruction = [
+    "You are a precision portrait landmark locator for official passport photo framing.",
+    "Locate the single main human face in the image and return exact normalized coordinates between 0.0 and 1.0 (where 0.0 is top/left edge and 1.0 is bottom/right edge):",
+    "- crownY: top-most point of the head including hair volume",
+    "- chinY: bottom-most tip of the chin",
+    "- faceCenterX: horizontal center of the face (bridge of nose)",
+    "- leftEye: { x, y } center of the eye on the left side of the image",
+    "- rightEye: { x, y } center of the eye on the right side of the image",
+    "If no human face is clearly visible, set detected to false.",
+  ].join("\n");
+
+  const schema = {
+    type: "object",
+    properties: {
+      detected: { type: "boolean" },
+      crownY: { type: "number" },
+      chinY: { type: "number" },
+      faceCenterX: { type: "number" },
+      leftEye: {
+        type: "object",
+        properties: { x: { type: "number" }, y: { type: "number" } },
+        required: ["x", "y"],
+      },
+      rightEye: {
+        type: "object",
+        properties: { x: { type: "number" }, y: { type: "number" } },
+        required: ["x", "y"],
+      },
+      confidence: { type: "number" },
+    },
+    required: ["detected", "crownY", "chinY", "faceCenterX"],
+  };
+
+  let outputText = "";
+  let modelUsed = candidates[0];
+
+  for (const model of candidates) {
+    try {
+      const interaction = await ai.interactions.create({
+        model,
+        store: false,
+        system_instruction: systemInstruction,
+        input: [
+          {
+            type: "text",
+            text: "Return normalized 0..1 coordinates for crownY, chinY, faceCenterX, leftEye, and rightEye of the main person.",
+          },
+          {
+            type: "image",
+            data: params.imageBase64,
+            mime_type: params.mimeType || "image/jpeg",
+          },
+        ],
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema,
+        },
+        generation_config: {
+          max_output_tokens: 400,
+        },
+      });
+      outputText = interaction.output_text?.trim() ?? "";
+      modelUsed = model;
+      if (outputText) break;
+    } catch {
+      continue;
+    }
+  }
+
+  if (!outputText) return null;
+  const parsed = parseJsonSafe<RawFaceFrameJson>(outputText);
+  if (!parsed || parsed.detected === false) return null;
+
+  const crownY = normalizeCoord01(parsed.crownY);
+  const chinY = normalizeCoord01(parsed.chinY);
+  const faceCenterX = normalizeCoord01(parsed.faceCenterX);
+  if (crownY === null || chinY === null || faceCenterX === null) return null;
+  if (chinY - crownY < 0.08) return null;
+
+  const lx = normalizeCoord01(parsed.leftEye?.x);
+  const ly = normalizeCoord01(parsed.leftEye?.y);
+  const rx = normalizeCoord01(parsed.rightEye?.x);
+  const ry = normalizeCoord01(parsed.rightEye?.y);
+
+  return {
+    crownY,
+    chinY,
+    faceCenterX,
+    ...(lx !== null && ly !== null ? { leftEye: { x: lx, y: ly } } : {}),
+    ...(rx !== null && ry !== null ? { rightEye: { x: rx, y: ry } } : {}),
+    confidence:
+      typeof parsed.confidence === "number" ? parsed.confidence : 0.9,
     modelUsed,
   };
 }

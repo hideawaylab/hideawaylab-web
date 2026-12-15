@@ -25,23 +25,35 @@ import {
   Printer,
   RefreshCw,
   RotateCcw,
+  ScanFace,
   ShieldCheck,
   Sliders,
   Sparkles,
   SwitchCamera,
   Upload,
+  Wand2,
   X,
   XCircle,
 } from "lucide-react";
 import {
   PASSPORT_SPECS,
   PASSPORT_SPEC_LIST,
+  computeAutoFrameTransform,
   computePrintSheetCells,
   patchJpegDpi,
+  type PassportFaceLandmarks,
   type PassportInspectionReport,
   type PassportPhotoSpec,
   type PassportSpecId,
 } from "@/lib/passport-specs";
+import {
+  RETOUCH_PRESETS,
+  RETOUCH_PRESET_LIST,
+  applyStudioRetouchToCanvas,
+  type PassportRetouchOptions,
+  type RetouchPresetId,
+} from "@/lib/passport-retouch";
+import { removePortraitBackgroundInBrowser } from "@/lib/passport-client-ai";
 import type { PassportBgEnvironment } from "@/lib/passport-ai";
 
 interface PassportStudioAppProps {
@@ -51,15 +63,16 @@ interface PassportStudioAppProps {
 }
 
 interface EditorTransform {
-  offsetX: number; // normalized fraction of canvas width (-1..1)
-  offsetY: number; // normalized fraction of canvas height (-1..1)
-  zoom: number; // 0.5..2.8 (1.0 = cover fit)
+  offsetX: number; // normalized fraction of canvas width (-0.8..0.8)
+  offsetY: number; // normalized fraction of canvas height (-0.8..0.8)
+  zoom: number; // 0.4..2.6 (1.0 = cover fit)
   rotation: number; // degrees (-10..10)
   flipX: boolean;
   brightness: number; // 80..135 (%)
   contrast: number; // 85..125 (%)
-  warmth: number; // 0..20
 }
+
+const DEFAULT_PRESET = RETOUCH_PRESETS["passport-safe"];
 
 const DEFAULT_TRANSFORM: EditorTransform = {
   offsetX: 0,
@@ -67,10 +80,25 @@ const DEFAULT_TRANSFORM: EditorTransform = {
   zoom: 1,
   rotation: 0,
   flipX: false,
-  brightness: 103,
-  contrast: 102,
-  warmth: 0,
+  brightness: DEFAULT_PRESET.brightness,
+  contrast: DEFAULT_PRESET.contrast,
 };
+
+const DEFAULT_RETOUCH: PassportRetouchOptions = {
+  skinSmooth: DEFAULT_PRESET.skinSmooth,
+  shadowLift: DEFAULT_PRESET.shadowLift,
+  autoWhiteBalance: DEFAULT_PRESET.autoWhiteBalance,
+  warmth: DEFAULT_PRESET.warmth,
+};
+
+type DrawablePortrait = HTMLImageElement | HTMLCanvasElement;
+
+function getDrawableSize(src: DrawablePortrait): { w: number; h: number } {
+  if (src instanceof HTMLImageElement) {
+    return { w: src.naturalWidth, h: src.naturalHeight };
+  }
+  return { w: src.width, h: src.height };
+}
 
 function canvasToJpegBytes(
   canvas: HTMLCanvasElement,
@@ -108,18 +136,37 @@ function triggerDownload(bytes: Uint8Array, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
+function imageToCompactJpegDataUrl(img: HTMLImageElement, maxSide = 640): string {
+  const scale = Math.min(
+    1,
+    maxSide / Math.max(img.naturalWidth, img.naturalHeight)
+  );
+  const w = Math.max(64, Math.round(img.naturalWidth * scale));
+  const h = Math.max(64, Math.round(img.naturalHeight * scale));
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext("2d");
+  if (!ctx) return "";
+  ctx.drawImage(img, 0, 0, w, h);
+  return c.toDataURL("image/jpeg", 0.85);
+}
+
 /**
  * Renders the composed portrait onto a target canvas with pure background separation.
- * Background hex stays mathematically exact (#FFFFFF stays #FFFFFF even with lighting edits).
+ * Background hex stays mathematically exact (#FFFFFF stays #FFFFFF regardless of retouching).
  */
 function drawPassportComposition(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
-  img: HTMLImageElement,
+  src: DrawablePortrait,
   bgHex: string,
   transform: EditorTransform
 ) {
+  const { w: srcW, h: srcH } = getDrawableSize(src);
+  if (srcW <= 0 || srcH <= 0) return;
+
   ctx.save();
   ctx.clearRect(0, 0, width, height);
 
@@ -127,51 +174,20 @@ function drawPassportComposition(
   ctx.fillStyle = bgHex;
   ctx.fillRect(0, 0, width, height);
 
-  // 2. Portrait layer on an offscreen canvas if warmth tint is enabled,
-  // so brightness/contrast/warmth never stain the pure white backdrop.
-  const coverScale = Math.max(
-    width / img.naturalWidth,
-    height / img.naturalHeight
-  );
-  const drawW = img.naturalWidth * coverScale * transform.zoom;
-  const drawH = img.naturalHeight * coverScale * transform.zoom;
+  // 2. Portrait layer (already retouched offscreen if retouch options are enabled)
+  const coverScale = Math.max(width / srcW, height / srcH);
+  const drawW = srcW * coverScale * transform.zoom;
+  const drawH = srcH * coverScale * transform.zoom;
   const centerX = width / 2 + transform.offsetX * width;
   const centerY = height / 2 + transform.offsetY * height;
-
-  const filterStr = `brightness(${transform.brightness}%) contrast(${transform.contrast}%)`;
-
-  if (transform.warmth > 0) {
-    const off = document.createElement("canvas");
-    off.width = width;
-    off.height = height;
-    const octx = off.getContext("2d");
-    if (octx) {
-      octx.save();
-      octx.translate(centerX, centerY);
-      if (transform.flipX) octx.scale(-1, 1);
-      octx.rotate((transform.rotation * Math.PI) / 180);
-      octx.filter = filterStr;
-      octx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
-      octx.restore();
-
-      // Apply subtle warm tone strictly inside non-transparent portrait pixels
-      octx.save();
-      octx.globalCompositeOperation = "source-atop";
-      octx.fillStyle = `rgba(255, 224, 196, ${(transform.warmth * 0.006).toFixed(3)})`;
-      octx.fillRect(0, 0, width, height);
-      octx.restore();
-
-      ctx.drawImage(off, 0, 0);
-      ctx.restore();
-      return;
-    }
-  }
 
   ctx.translate(centerX, centerY);
   if (transform.flipX) ctx.scale(-1, 1);
   ctx.rotate((transform.rotation * Math.PI) / 180);
-  ctx.filter = filterStr;
-  ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+  ctx.filter = `brightness(${transform.brightness}%) contrast(${transform.contrast}%)`;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(src, -drawW / 2, -drawH / 2, drawW, drawH);
   ctx.restore();
 }
 
@@ -187,7 +203,6 @@ function drawOfficialGuidesOverlay(
   const { crownMinY, crownMaxY, chinMinY, chinMaxY, eyeLineY } = spec.guides;
   ctx.save();
 
-  // Crown safe zone band
   ctx.fillStyle = "rgba(16, 185, 129, 0.14)";
   ctx.fillRect(
     0,
@@ -196,11 +211,9 @@ function drawOfficialGuidesOverlay(
     (crownMaxY - crownMinY) * height
   );
 
-  // Chin safe zone band
   ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
   ctx.fillRect(0, chinMinY * height, width, (chinMaxY - chinMinY) * height);
 
-  // Vertical center symmetry axis
   ctx.strokeStyle = "rgba(16, 185, 129, 0.55)";
   ctx.lineWidth = Math.max(1.5, width * 0.0022);
   ctx.setLineDash([8, 6]);
@@ -209,7 +222,6 @@ function drawOfficialGuidesOverlay(
   ctx.lineTo(width / 2, height);
   ctx.stroke();
 
-  // Eye line
   ctx.strokeStyle = "rgba(245, 158, 11, 0.85)";
   ctx.lineWidth = Math.max(2, width * 0.0026);
   ctx.setLineDash([10, 6]);
@@ -218,7 +230,6 @@ function drawOfficialGuidesOverlay(
   ctx.lineTo(width * 0.88, eyeLineY * height);
   ctx.stroke();
 
-  // Face oval silhouette centered between crown and chin
   const ovalTop = ((crownMinY + crownMaxY) / 2) * height;
   const ovalBottom = ((chinMinY + chinMaxY) / 2) * height;
   const ovalCy = (ovalTop + ovalBottom) / 2;
@@ -232,7 +243,6 @@ function drawOfficialGuidesOverlay(
   ctx.ellipse(width / 2, ovalCy, ovalRx, ovalRy, 0, 0, Math.PI * 2);
   ctx.stroke();
 
-  // Labels with subtle dark pill backing for crisp readability on white background
   const drawTag = (text: string, x: number, y: number, color: string) => {
     ctx.setLineDash([]);
     const fontSize = Math.max(18, Math.round(width * 0.025));
@@ -276,7 +286,6 @@ function drawPrintSheet4x6(
   const cells = computePrintSheetCells(spec);
 
   for (const cell of cells) {
-    // Draw exact physical-scale portrait cut
     ctx.drawImage(
       singleCutCanvas,
       0,
@@ -289,12 +298,10 @@ function drawPrintSheet4x6(
       cell.height
     );
 
-    // Subtle hairline border so pure white photos remain clearly distinguishable for cutting
     ctx.strokeStyle = "#CBD5E1";
     ctx.lineWidth = 1;
     ctx.strokeRect(cell.x + 0.5, cell.y + 0.5, cell.width - 1, cell.height - 1);
 
-    // Outer corner crop marks (never bleed inside the photo area)
     ctx.strokeStyle = "#64748B";
     ctx.lineWidth = 1.5;
     const mark = 12;
@@ -317,7 +324,6 @@ function drawPrintSheet4x6(
     }
   }
 
-  // Tiny footer metadata in outer margin (safe away from photo cuts)
   ctx.fillStyle = "#94A3B8";
   ctx.font = "500 18px system-ui, -apple-system, sans-serif";
   ctx.textAlign = "center";
@@ -341,6 +347,14 @@ export function PassportStudioApp({
   const [showGuides, setShowGuides] = useState<boolean>(true);
   const [transform, setTransform] = useState<EditorTransform>(DEFAULT_TRANSFORM);
 
+  // Retouch ("스튜디오 안전 포샵") state
+  const [retouchPreset, setRetouchPreset] =
+    useState<RetouchPresetId>("passport-safe");
+  const [retouch, setRetouch] =
+    useState<PassportRetouchOptions>(DEFAULT_RETOUCH);
+  const [retouchedSource, setRetouchedSource] =
+    useState<DrawablePortrait | null>(null);
+
   // Uploaded / captured source photo state
   const [originalFile, setOriginalFile] = useState<File | null>(null);
   const [originalImg, setOriginalImg] = useState<HTMLImageElement | null>(null);
@@ -348,7 +362,13 @@ export function PassportStudioApp({
   const [useCutout, setUseCutout] = useState<boolean>(true);
   const [bgModelUsed, setBgModelUsed] = useState<string | null>(null);
 
-  // Background removal environment & progress
+  // Auto-framing AI landmarks & status
+  const [detectedLandmarks, setDetectedLandmarks] =
+    useState<PassportFaceLandmarks | null>(null);
+  const [autoFraming, setAutoFraming] = useState<boolean>(false);
+  const [autoFrameStatus, setAutoFrameStatus] = useState<string | null>(null);
+
+  // Dual-engine background removal status
   const [bgEnv, setBgEnv] = useState<PassportBgEnvironment>(initialBgEnv);
   const [removingBg, setRemovingBg] = useState<boolean>(false);
   const [bgError, setBgError] = useState<string | null>(null);
@@ -362,7 +382,7 @@ export function PassportStudioApp({
 
   // Download feedback
   const [exportingType, setExportingType] = useState<
-    "online" | "sheet" | null
+    "online" | "daiso" | "sheet" | null
   >(null);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
 
@@ -371,6 +391,11 @@ export function PassportStudioApp({
   const [cameraFacing, setCameraFacing] = useState<"user" | "environment">(
     "user"
   );
+  const [cameraZoomRange, setCameraZoomRange] = useState<{
+    min: number;
+    max: number;
+    current: number;
+  } | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [isDragOver, setIsDragOver] = useState<boolean>(false);
@@ -380,6 +405,8 @@ export function PassportStudioApp({
   const sheetPreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const photoSessionRef = useRef<number>(0);
+
   const dragStateRef = useRef<{
     active: boolean;
     pointerId: number;
@@ -396,12 +423,53 @@ export function PassportStudioApp({
     initOffsetY: 0,
   });
 
-  const activeImg = useMemo(
+  const activeRawImg = useMemo(
     () => (useCutout && cutoutImg ? cutoutImg : originalImg),
     [useCutout, cutoutImg, originalImg]
   );
 
-  // Sync allowed background color when spec switches
+  // Recompute cached studio-retouched portrait canvas ONLY when source image or retouch knobs change
+  // -> keeps dragging/zooming/rotating silky 60fps on mobile devices!
+  useEffect(() => {
+    if (!activeRawImg) {
+      setRetouchedSource(null);
+      return;
+    }
+
+    const needsPixelRetouch =
+      retouch.skinSmooth > 0 ||
+      retouch.shadowLift > 0 ||
+      retouch.autoWhiteBalance ||
+      retouch.warmth > 0;
+
+    if (!needsPixelRetouch) {
+      setRetouchedSource(activeRawImg);
+      return;
+    }
+
+    const maxSide = 1200;
+    const scale = Math.min(
+      1,
+      maxSide / Math.max(activeRawImg.naturalWidth, activeRawImg.naturalHeight)
+    );
+    const w = Math.max(64, Math.round(activeRawImg.naturalWidth * scale));
+    const h = Math.max(64, Math.round(activeRawImg.naturalHeight * scale));
+
+    const off = document.createElement("canvas");
+    off.width = w;
+    off.height = h;
+    const ctx = off.getContext("2d");
+    if (!ctx) {
+      setRetouchedSource(activeRawImg);
+      return;
+    }
+
+    ctx.drawImage(activeRawImg, 0, 0, w, h);
+    applyStudioRetouchToCanvas(off, retouch);
+    setRetouchedSource(off);
+  }, [activeRawImg, retouch]);
+
+  // Sync allowed background color & immediately re-apply cached auto-frame when spec switches
   useEffect(() => {
     const allowed = spec.allowedBackgrounds.some((b) => b.hex === bgHex);
     if (!allowed) {
@@ -409,7 +477,27 @@ export function PassportStudioApp({
     }
     setInspectionReport(null);
     setExportNotice(null);
-  }, [spec, bgHex]);
+
+    if (detectedLandmarks && originalImg) {
+      const fitted = computeAutoFrameTransform({
+        landmarks: detectedLandmarks,
+        imgWidth: originalImg.naturalWidth,
+        imgHeight: originalImg.naturalHeight,
+        spec,
+      });
+      setTransform((prev) => ({
+        ...prev,
+        offsetX: fitted.offsetX,
+        offsetY: fitted.offsetY,
+        zoom: fitted.zoom,
+        rotation: fitted.rotation,
+        flipX: false,
+      }));
+      setAutoFrameStatus(
+        `${spec.shortLabel} 규격에 맞춰 자동 재배치 완료 (확대 ${Math.round(fitted.zoom * 100)}% · 수평 ${fitted.rotation > 0 ? `+${fitted.rotation}` : fitted.rotation}°)`
+      );
+    }
+  }, [spec, bgHex, detectedLandmarks, originalImg]);
 
   // Stop camera cleanly
   const stopCamera = useCallback(() => {
@@ -422,9 +510,11 @@ export function PassportStudioApp({
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    setCameraZoomRange(null);
     setCountdown(null);
   }, []);
 
+  // Wide-angle camera startup (requests native uncropped sensor & forces minimum wide zoom)
   const startCamera = useCallback(
     async (facing: "user" | "environment") => {
       stopCamera();
@@ -442,12 +532,41 @@ export function PassportStudioApp({
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: facing },
-            width: { ideal: 1280 },
-            height: { ideal: 1600 },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
           },
           audio: false,
         });
         streamRef.current = stream;
+
+        // Force widest optical/digital zoom supported by the phone lens
+        const track = stream.getVideoTracks()[0];
+        if (track && typeof track.getCapabilities === "function") {
+          const caps = track.getCapabilities() as MediaTrackCapabilities & {
+            zoom?: { min?: number; max?: number };
+          };
+          if (
+            caps.zoom &&
+            typeof caps.zoom.min === "number" &&
+            typeof caps.zoom.max === "number" &&
+            caps.zoom.max > caps.zoom.min
+          ) {
+            const minZoom = caps.zoom.min;
+            try {
+              await track.applyConstraints({
+                advanced: [{ zoom: minZoom } as MediaTrackConstraintSet],
+              });
+            } catch {
+              // Ignore if device rejects zoom constraint
+            }
+            setCameraZoomRange({
+              min: minZoom,
+              max: Math.min(caps.zoom.max, minZoom + 2),
+              current: minZoom,
+            });
+          }
+        }
+
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play().catch(() => {});
@@ -465,6 +584,19 @@ export function PassportStudioApp({
     [stopCamera]
   );
 
+  const handleCameraZoomChange = async (nextZoom: number) => {
+    setCameraZoomRange((prev) => (prev ? { ...prev, current: nextZoom } : null));
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track) return;
+    try {
+      await track.applyConstraints({
+        advanced: [{ zoom: nextZoom } as MediaTrackConstraintSet],
+      });
+    } catch {
+      // Ignore unsupported zoom steps
+    }
+  };
+
   useEffect(() => {
     if (cameraOpen) {
       void startCamera(cameraFacing);
@@ -476,33 +608,247 @@ export function PassportStudioApp({
     };
   }, [cameraOpen, cameraFacing, startCamera, stopCamera]);
 
-  // Load any File into originalImg
-  const loadPhotoFile = useCallback((file: File) => {
-    if (file.size > 15 * 1024 * 1024) {
-      setBgError("사진 파일은 최대 15MB까지 업로드할 수 있습니다.");
-      return;
-    }
-    setBgError(null);
-    setInspectError(null);
-    setInspectionReport(null);
-    setExportNotice(null);
-    setCutoutImg(null);
-    setBgModelUsed(null);
-    setOriginalFile(file);
-    setTransform(DEFAULT_TRANSFORM);
+  // Dual-Engine 0-Cost AI Portrait Background Removal
+  // mode: "auto" tries browser MediaPipe immediately (or server rembg if explicitly chosen)
+  const executeBackgroundRemoval = useCallback(
+    async (
+      img: HTMLImageElement,
+      file: File | null,
+      sessionId: number,
+      engine: "auto" | "browser" | "server" = "auto"
+    ) => {
+      setRemovingBg(true);
+      setBgError(null);
 
-    const url = URL.createObjectURL(file);
-    const img = new Image();
-    img.onload = () => {
-      setOriginalImg(img);
-      URL.revokeObjectURL(url);
-    };
-    img.onerror = () => {
-      setBgError("선택한 이미지를 불러올 수 없습니다. JPG, PNG, WEBP 파일을 확인해 주세요.");
-      URL.revokeObjectURL(url);
-    };
-    img.src = url;
-  }, []);
+      // Helper for instant 0-cost in-browser MediaPipe cutout (works 100% even without server rembg)
+      const runBrowserCutout = async () => {
+        const { cutoutImage, modelUsed } =
+          await removePortraitBackgroundInBrowser(img);
+        if (photoSessionRef.current !== sessionId) return;
+        setCutoutImg(cutoutImage);
+        setUseCutout(true);
+        setBgModelUsed(`브라우저 AI (${modelUsed})`);
+      };
+
+      // Helper for Oracle server `rembg` cutout
+      const runServerCutout = async () => {
+        if (!file) throw new Error("원본 파일이 없습니다.");
+        const form = new FormData();
+        form.append("image", file);
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 35_000);
+        try {
+          const res = await fetch("/api/passport/remove-bg", {
+            method: "POST",
+            body: form,
+            signal: controller.signal,
+          });
+          if (!res.ok) {
+            const errData = (await res.json().catch(() => ({}))) as {
+              code?: string;
+              error?: string;
+              installHint?: string;
+            };
+            if (errData.code === "REMBG_NOT_INSTALLED") {
+              setBgEnv((prev) => ({
+                ...prev,
+                rembgAvailable: false,
+                installHint: errData.installHint || prev.installHint,
+              }));
+            }
+            throw new Error(
+              errData.error || `서버 배경 제거 실패 (${res.status})`
+            );
+          }
+          const modelHeader = res.headers.get("X-Passport-Bg-Model");
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          const serverImg = await new Promise<HTMLImageElement>(
+            (resolve, reject) => {
+              const out = new Image();
+              out.onload = () => {
+                URL.revokeObjectURL(url);
+                resolve(out);
+              };
+              out.onerror = () => {
+                URL.revokeObjectURL(url);
+                reject(new Error("서버 배경 제거 결과 표시 실패"));
+              };
+              out.src = url;
+            }
+          );
+          if (photoSessionRef.current !== sessionId) return;
+          setCutoutImg(serverImg);
+          setUseCutout(true);
+          setBgModelUsed(`서버 정밀 (${modelHeader || "rembg"})`);
+          setBgEnv((prev) => ({ ...prev, rembgAvailable: true }));
+        } finally {
+          window.clearTimeout(timer);
+        }
+      };
+
+      try {
+        if (engine === "server") {
+          await runServerCutout();
+        } else if (engine === "browser") {
+          await runBrowserCutout();
+        } else {
+          // Auto mode: run instant browser AI cutout first when server rembg isn't ready;
+          // if server rembg IS ready, try server first and seamlessly fall back to browser AI.
+          if (bgEnv.rembgAvailable && file) {
+            try {
+              await runServerCutout();
+            } catch {
+              await runBrowserCutout();
+            }
+          } else {
+            await runBrowserCutout();
+          }
+        }
+      } catch (err) {
+        if (photoSessionRef.current === sessionId) {
+          setBgError(
+            err instanceof Error
+              ? err.message
+              : "AI 배경 제거 중 오류가 발생했습니다."
+          );
+        }
+      } finally {
+        if (photoSessionRef.current === sessionId) {
+          setRemovingBg(false);
+        }
+      }
+    },
+    [bgEnv.rembgAvailable]
+  );
+
+  // Automatic AI Face Framing & Auto-Leveling
+  const executeAutoFrame = useCallback(
+    async (
+      img: HTMLImageElement,
+      targetSpec: PassportPhotoSpec,
+      sessionId: number
+    ) => {
+      if (!geminiReady) {
+        setAutoFrameStatus("수동 드래그 및 슬라이더로 얼굴을 타원에 맞춰 주세요.");
+        return;
+      }
+
+      setAutoFraming(true);
+      setAutoFrameStatus("AI가 얼굴 위치·크기·수평 각도를 분석 중입니다...");
+
+      try {
+        const dataUrl = imageToCompactJpegDataUrl(img, 640);
+        const res = await fetch("/api/passport/auto-frame", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            imageBase64: dataUrl,
+            mimeType: "image/jpeg",
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          landmarks?: PassportFaceLandmarks | null;
+        };
+
+        if (photoSessionRef.current !== sessionId) return;
+
+        if (data.landmarks) {
+          setDetectedLandmarks(data.landmarks);
+          const fitted = computeAutoFrameTransform({
+            landmarks: data.landmarks,
+            imgWidth: img.naturalWidth,
+            imgHeight: img.naturalHeight,
+            spec: targetSpec,
+          });
+          setTransform((prev) => ({
+            ...prev,
+            offsetX: fitted.offsetX,
+            offsetY: fitted.offsetY,
+            zoom: fitted.zoom,
+            rotation: fitted.rotation,
+            flipX: false,
+          }));
+          setAutoFrameStatus(
+            `AI 자동 규격 맞춤 완료 (확대 ${Math.round(fitted.zoom * 100)}% · 수평 ${fitted.rotation > 0 ? `+${fitted.rotation}` : fitted.rotation}° 자동 보정)`
+          );
+        } else {
+          setAutoFrameStatus(
+            "얼굴 자동 감지 결과가 불명확해 기본 중앙으로 배치했습니다. 손으로 살짝 맞춰 주세요."
+          );
+        }
+      } catch {
+        if (photoSessionRef.current === sessionId) {
+          setAutoFrameStatus("자동 분석이 지연되어 기본 배치로 표시했습니다. 직접 조정하실 수 있습니다.");
+        }
+      } finally {
+        if (photoSessionRef.current === sessionId) {
+          setAutoFraming(false);
+        }
+      }
+    },
+    [geminiReady]
+  );
+
+  // Load any File into originalImg and AUTOMATICALLY run ① AI Auto-Frame + ② AI White Background Cutout
+  const loadPhotoFile = useCallback(
+    (file: File) => {
+      if (file.size > 15 * 1024 * 1024) {
+        setBgError("사진 파일은 최대 15MB까지 업로드할 수 있습니다.");
+        return;
+      }
+      const nextSession = photoSessionRef.current + 1;
+      photoSessionRef.current = nextSession;
+
+      setBgError(null);
+      setInspectError(null);
+      setInspectionReport(null);
+      setExportNotice(null);
+      setCutoutImg(null);
+      setBgModelUsed(null);
+      setDetectedLandmarks(null);
+      setAutoFrameStatus(null);
+      setOriginalFile(file);
+
+      // Apply recommended studio-safe passport retouch preset by default
+      const preset = RETOUCH_PRESETS["passport-safe"];
+      setRetouchPreset("passport-safe");
+      setRetouch({
+        skinSmooth: preset.skinSmooth,
+        shadowLift: preset.shadowLift,
+        autoWhiteBalance: preset.autoWhiteBalance,
+        warmth: preset.warmth,
+      });
+      setTransform({
+        ...DEFAULT_TRANSFORM,
+        brightness: preset.brightness,
+        contrast: preset.contrast,
+      });
+
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        if (photoSessionRef.current !== nextSession) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        setOriginalImg(img);
+        URL.revokeObjectURL(url);
+
+        // Run both AI Auto-Framing AND AI White Background Removal automatically in parallel!
+        void executeAutoFrame(img, spec, nextSession);
+        void executeBackgroundRemoval(img, file, nextSession, "auto");
+      };
+      img.onerror = () => {
+        setBgError(
+          "선택한 이미지를 불러올 수 없습니다. JPG, PNG, WEBP 파일을 확인해 주세요."
+        );
+        URL.revokeObjectURL(url);
+      };
+      img.src = url;
+    },
+    [executeAutoFrame, executeBackgroundRemoval, spec]
+  );
 
   const captureCameraFrame = useCallback(() => {
     const video = videoRef.current;
@@ -513,7 +859,7 @@ export function PassportStudioApp({
     const ctx = capCanvas.getContext("2d");
     if (!ctx) return;
 
-    // If front-facing camera, capture mirrored to match user's live preview
+    // Mirror front camera capture so it matches the live preview
     if (cameraFacing === "user") {
       ctx.translate(capCanvas.width, 0);
       ctx.scale(-1, 1);
@@ -536,7 +882,7 @@ export function PassportStudioApp({
     );
   }, [cameraFacing, loadPhotoFile]);
 
-  // 3-second shutter countdown effect
+  // Countdown timer effect
   useEffect(() => {
     if (countdown === null) return;
     if (countdown <= 0) {
@@ -550,10 +896,10 @@ export function PassportStudioApp({
     return () => window.clearTimeout(timer);
   }, [countdown, captureCameraFrame]);
 
-  // Render live studio canvas + 4x6 print sheet thumbnail whenever composition changes
+  // Render live studio canvas + 4x6 print sheet thumbnail at 60fps from cached retouchedSource
   useEffect(() => {
     const canvas = previewCanvasRef.current;
-    if (!canvas || !activeImg) return;
+    if (!canvas || !retouchedSource) return;
 
     const previewW = spec.onlinePx.width * 2;
     const previewH = spec.onlinePx.height * 2;
@@ -565,12 +911,18 @@ export function PassportStudioApp({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    drawPassportComposition(ctx, previewW, previewH, activeImg, bgHex, transform);
+    drawPassportComposition(
+      ctx,
+      previewW,
+      previewH,
+      retouchedSource,
+      bgHex,
+      transform
+    );
     if (showGuides) {
       drawOfficialGuidesOverlay(ctx, previewW, previewH, spec);
     }
 
-    // Also update live 4x6 sheet preview thumbnail
     const sheetCanvas = sheetPreviewCanvasRef.current;
     if (sheetCanvas) {
       const cleanCut = document.createElement("canvas");
@@ -582,18 +934,18 @@ export function PassportStudioApp({
           cctx,
           cleanCut.width,
           cleanCut.height,
-          activeImg,
+          retouchedSource,
           bgHex,
           transform
         );
         drawPrintSheet4x6(sheetCanvas, cleanCut, spec);
       }
     }
-  }, [activeImg, bgHex, showGuides, spec, transform]);
+  }, [retouchedSource, bgHex, showGuides, spec, transform]);
 
-  // Pointer drag handlers for smooth pan on both mobile touch and mouse
+  // Pointer drag handlers
   const handlePointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (!activeImg) return;
+    if (!retouchedSource) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     dragStateRef.current = {
       active: true,
@@ -639,83 +991,42 @@ export function PassportStudioApp({
     }
   };
 
-  // Call 0-cost server `rembg` API
-  const handleRemoveBackground = async () => {
-    if (!originalFile) return;
-    setRemovingBg(true);
-    setBgError(null);
-    setInspectionReport(null);
-
-    try {
-      const form = new FormData();
-      form.append("image", originalFile);
-
-      const res = await fetch("/api/passport/remove-bg", {
-        method: "POST",
-        body: form,
-      });
-
-      if (!res.ok) {
-        const errData = (await res.json().catch(() => ({}))) as {
-          code?: string;
-          error?: string;
-          installHint?: string;
-        };
-        if (errData.code === "REMBG_NOT_INSTALLED") {
-          setBgEnv((prev) => ({
-            ...prev,
-            rembgAvailable: false,
-            installHint: errData.installHint || prev.installHint,
-          }));
-        }
-        throw new Error(
-          errData.error || `배경 제거 요청에 실패했습니다 (${res.status}).`
-        );
-      }
-
-      const modelHeader = res.headers.get("X-Passport-Bg-Model");
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      await new Promise<void>((resolve, reject) => {
-        const img = new Image();
-        img.onload = () => {
-          setCutoutImg(img);
-          setUseCutout(true);
-          setBgModelUsed(modelHeader || "rembg (u2net_human_seg)");
-          setBgEnv((prev) => ({ ...prev, rembgAvailable: true }));
-          URL.revokeObjectURL(url);
-          resolve();
-        };
-        img.onerror = () => {
-          URL.revokeObjectURL(url);
-          reject(new Error("배경 제거 결과 이미지를 표시하지 못했습니다."));
-        };
-        img.src = url;
-      });
-    } catch (err) {
-      setBgError(
-        err instanceof Error
-          ? err.message
-          : "AI 배경 제거 중 오류가 발생했습니다."
-      );
-    } finally {
-      setRemovingBg(false);
-    }
+  const applyPreset = (id: RetouchPresetId) => {
+    const preset = RETOUCH_PRESETS[id];
+    setRetouchPreset(id);
+    setRetouch({
+      skinSmooth: preset.skinSmooth,
+      shadowLift: preset.shadowLift,
+      autoWhiteBalance: preset.autoWhiteBalance,
+      warmth: preset.warmth,
+    });
+    setTransform((prev) => ({
+      ...prev,
+      brightness: preset.brightness,
+      contrast: preset.contrast,
+    }));
   };
 
   // Build clean (guide-free) composed canvas at requested resolution
   const buildCleanCutCanvas = useCallback(
     (width: number, height: number): HTMLCanvasElement | null => {
-      if (!activeImg) return null;
+      if (!retouchedSource) return null;
       const off = document.createElement("canvas");
       off.width = width;
       off.height = height;
       const ctx = off.getContext("2d");
       if (!ctx) return null;
-      drawPassportComposition(ctx, width, height, activeImg, bgHex, transform);
+      drawPassportComposition(
+        ctx,
+        width,
+        height,
+        retouchedSource,
+        bgHex,
+        transform
+      );
       return off;
     },
-    [activeImg, bgHex, transform]
+    [retouchedSource, bgHex, transform]
   );
 
   // Call Gemini Free Tier 7-point official compliance inspector
@@ -764,7 +1075,7 @@ export function PassportStudioApp({
     }
   };
 
-  // Download 1: Online portal submission JPG with strict KB ceiling & true 300 DPI JFIF header
+  // Download 1: Online portal submission JPG (Gov24 / DS-160, 300 DPI JFIF, strict KB ceiling)
   const handleExportOnlineJpeg = async () => {
     const clean = buildCleanCutCanvas(
       spec.onlinePx.width,
@@ -784,20 +1095,16 @@ export function PassportStudioApp({
         const raw = await canvasToJpegBytes(clean, q);
         const patched = patchJpegDpi(raw, 300);
         chosenBytes = patched;
-        if (patched.byteLength <= maxBytes) {
-          break;
-        }
+        if (patched.byteLength <= maxBytes) break;
       }
 
-      if (!chosenBytes) {
-        throw new Error("온라인 제출용 파일 생성에 실패했습니다.");
-      }
+      if (!chosenBytes) throw new Error("온라인 제출용 파일 생성에 실패했습니다.");
 
       const filename = `hideaway-${spec.id}-online-300dpi.jpg`;
       triggerDownload(chosenBytes, filename);
       const kb = Math.max(1, Math.round(chosenBytes.byteLength / 1024));
       setExportNotice(
-        `온라인 제출용 파일 저장 완료: ${spec.onlinePx.width}×${spec.onlinePx.height}px · ${kb}KB · 300 DPI JFIF 적용 (${filename})`
+        `정부24·온라인용 저장 완료: ${spec.onlinePx.width}×${spec.onlinePx.height}px · ${kb}KB · 300 DPI JFIF (${filename})`
       );
     } catch (err) {
       setExportNotice(
@@ -808,7 +1115,36 @@ export function PassportStudioApp({
     }
   };
 
-  // Download 2: 4x6 inch (1800x1200 @ 300 DPI) Print Sheet JPG with exact physical-scale grid & crop marks
+  // Download 2: Daiso 2,000-won Kiosk "증명/여권 메뉴" Ultra-Sharp 1-Cut JPG (600 DPI JFIF)
+  const handleExportDaisoHighResSingle = async () => {
+    const clean = buildCleanCutCanvas(
+      spec.highResPx.width,
+      spec.highResPx.height
+    );
+    if (!clean) return;
+
+    setExportingType("daiso");
+    setExportNotice(null);
+
+    try {
+      const raw = await canvasToJpegBytes(clean, 0.96);
+      const patched = patchJpegDpi(raw, 600);
+      const filename = `hideaway-${spec.id}-daiso-2000won-600dpi.jpg`;
+      triggerDownload(patched, filename);
+      const kb = Math.max(1, Math.round(patched.byteLength / 1024));
+      setExportNotice(
+        `다이소 2,000원 증명/여권 메뉴용 저장 완료: ${spec.highResPx.width}×${spec.highResPx.height}px · ${kb}KB · 600 DPI 초고화질 (${filename})`
+      );
+    } catch (err) {
+      setExportNotice(
+        err instanceof Error ? err.message : "초고화질 파일 생성에 실패했습니다."
+      );
+    } finally {
+      setExportingType(null);
+    }
+  };
+
+  // Download 3: 4x6 inch (1800x1200 @ 300 DPI) Print Sheet JPG with exact physical-scale cuts & crop marks
   const handleExportPrintSheet4x6 = async () => {
     const clean = buildCleanCutCanvas(
       spec.onlinePx.width,
@@ -822,7 +1158,7 @@ export function PassportStudioApp({
     try {
       const sheetCanvas = document.createElement("canvas");
       drawPrintSheet4x6(sheetCanvas, clean, spec);
-      const raw = await canvasToJpegBytes(sheetCanvas, 0.94);
+      const raw = await canvasToJpegBytes(sheetCanvas, 0.95);
       const patched = patchJpegDpi(raw, 300);
 
       const cutCount = spec.sheetGrid.cols * spec.sheetGrid.rows;
@@ -830,7 +1166,7 @@ export function PassportStudioApp({
       triggerDownload(patched, filename);
       const kb = Math.max(1, Math.round(patched.byteLength / 1024));
       setExportNotice(
-        `4×6 인화지 배치 파일 저장 완료: 1800×1200px (${cutCount}컷) · ${kb}KB · 300 DPI JFIF 적용 (${filename})`
+        `4×6 인화지 ${cutCount}장 배치 저장 완료: 1800×1200px · ${kb}KB · 300 DPI JFIF (${filename})`
       );
     } catch (err) {
       setExportNotice(
@@ -862,11 +1198,11 @@ export function PassportStudioApp({
             <div className="inline-flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-emerald-200">
                 <Camera className="h-3.5 w-3.5" />
-                HIDEAWAY LAB · FLAGSHIP WEB APP 01
+                HIDEAWAY LAB · PASSPORT STUDIO v2
               </span>
               <span className="inline-flex items-center gap-1 rounded-full border border-sky-400/30 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-200">
                 <ShieldCheck className="h-3.5 w-3.5" />
-                서버 사진 저장 0초 · 처리 즉시 자동 파기
+                서버 사진 저장 0초 · 브라우저 즉시 AI 누끼
               </span>
             </div>
 
@@ -874,34 +1210,34 @@ export function PassportStudioApp({
               스마트폰 여권 · 증명사진 AI 스튜디오
             </h1>
             <p className="mt-2.5 break-keep text-sm leading-relaxed text-zinc-300">
-              사진관에 가지 않아도 스마트폰 촬영 한 번으로{" "}
-              <strong className="text-white">AI 순백색 배경 제거</strong>,{" "}
-              <strong className="text-white">외교부 7대 반려 항목 AI 검수</strong>,{" "}
+              찍기만 하면{" "}
+              <strong className="text-white">AI 자동 크기·수평 맞춤</strong> +{" "}
+              <strong className="text-white">즉시 순백색 배경 제거</strong> +{" "}
+              <strong className="text-white">여권 안전 스튜디오 보정</strong>까지
+              자동 완성되며,{" "}
               <strong className="text-emerald-300">
-                정부24 온라인용 300 DPI 파일 + 4×6 인화지 8장 배치
+                정부24 · 다이소 2,000원 인화기 · 4×6 8컷 인화
               </strong>
-              까지 무료로 완성합니다.
+              파일을 무료로 저장할 수 있습니다.
             </p>
           </div>
 
           <div className="flex flex-wrap gap-2 text-xs">
             <span className="rounded-xl border border-white/10 bg-black/35 px-3 py-2 text-zinc-300">
-              <span className="block text-[10px] text-zinc-500">해상도 규격</span>
-              <strong className="text-emerald-300">300 DPI JFIF</strong>
-            </span>
-            <span className="rounded-xl border border-white/10 bg-black/35 px-3 py-2 text-zinc-300">
-              <span className="block text-[10px] text-zinc-500">인화지 출력</span>
-              <strong className="text-sky-300">4×6 ({cutCount}장 실물비율)</strong>
-            </span>
-            <span className="rounded-xl border border-white/10 bg-black/35 px-3 py-2 text-zinc-300">
-              <span className="block text-[10px] text-zinc-500">배경 엔진</span>
-              <strong
-                className={
-                  bgEnv.rembgAvailable ? "text-emerald-300" : "text-amber-300"
-                }
-              >
-                {bgEnv.rembgAvailable ? "AI 누끼 가동 중" : "수동 배경 모드"}
+              <span className="block text-[10px] text-zinc-500">배경 제거 AI</span>
+              <strong className="text-emerald-300">
+                {bgEnv.rembgAvailable
+                  ? "듀얼 AI (서버+브라우저)"
+                  : "즉시 브라우저 AI 가동"}
               </strong>
+            </span>
+            <span className="rounded-xl border border-white/10 bg-black/35 px-3 py-2 text-zinc-300">
+              <span className="block text-[10px] text-zinc-500">다이소 2,000원</span>
+              <strong className="text-cyan-300">600 DPI · 4×6 호환</strong>
+            </span>
+            <span className="rounded-xl border border-white/10 bg-black/35 px-3 py-2 text-zinc-300">
+              <span className="block text-[10px] text-zinc-500">자동 맞춤</span>
+              <strong className="text-sky-300">크기 · 중앙 · 수평</strong>
             </span>
           </div>
         </div>
@@ -947,8 +1283,8 @@ export function PassportStudioApp({
                 </div>
                 <p className="mt-1 text-xs text-zinc-300">{item.label}</p>
                 <p className="mt-2 font-mono text-[11px] text-zinc-400">
-                  온라인 {item.onlinePx.width}×{item.onlinePx.height}px · 최대{" "}
-                  {item.maxOnlineKb}KB
+                  온라인 {item.onlinePx.width}×{item.onlinePx.height}px · 다이소용{" "}
+                  {item.highResPx.width}×{item.highResPx.height}px
                 </p>
               </button>
             );
@@ -956,22 +1292,22 @@ export function PassportStudioApp({
         </div>
       </section>
 
-      {/* Live Mobile / Webcam Capture Modal */}
+      {/* Wide-Angle Live Camera Capture Panel */}
       {cameraOpen && (
         <section className="mt-6 overflow-hidden rounded-3xl border border-emerald-400/40 bg-[#0d1016] p-4 sm:p-6">
           <div className="mb-3 flex items-center justify-between gap-2">
             <div>
               <h3 className="text-base font-bold text-white">
-                실시간 가이드 카메라 촬영 ({spec.shortLabel})
+                광각 가이드 카메라 촬영 ({spec.shortLabel})
               </h3>
               <p className="text-xs text-zinc-400">
-                밝은 단색 벽 앞에서 정면을 바라보고, 정수리와 턱을 초록색 타원에 맞춰 주세요.
+                최대 광각으로 전체 시야를 보여드립니다. 얼굴과 어깨가 프레임 안에 편안히 들어오면 촬영하세요 — 찍은 뒤 AI가 규격 크기·수평·흰 배경으로 자동 맞춰드립니다.
               </p>
             </div>
             <button
               type="button"
               onClick={() => setCameraOpen(false)}
-              className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/15 bg-white/5 text-zinc-300 hover:bg-white/10 hover:text-white"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-white/5 text-zinc-300 hover:bg-white/10 hover:text-white"
               aria-label="카메라 닫기"
             >
               <X className="h-4 w-4" />
@@ -983,67 +1319,66 @@ export function PassportStudioApp({
               {cameraError}
             </div>
           ) : (
-            <div className="mx-auto max-w-md">
-              <div
-                className="relative overflow-hidden rounded-2xl border border-white/15 bg-black"
-                style={{
-                  aspectRatio: `${spec.physicalMm.width} / ${spec.physicalMm.height}`,
-                }}
-              >
+            <div className="mx-auto max-w-lg">
+              {/* Full uncropped sensor preview (object-contain) so selfie face never looks over-zoomed */}
+              <div className="relative flex min-h-[320px] max-h-[62vh] w-full items-center justify-center overflow-hidden rounded-2xl border border-white/15 bg-black">
                 <video
                   ref={videoRef}
                   playsInline
                   muted
                   autoPlay
-                  className={`h-full w-full object-cover ${
+                  className={`max-h-[62vh] w-full object-contain ${
                     cameraFacing === "user" ? "-scale-x-100" : ""
                   }`}
                 />
 
-                {/* Translucent Official Silhouette Guide Overlay */}
+                {/* Comfortable centered silhouette guide inside full wide view */}
                 <svg
-                  viewBox="0 0 350 450"
+                  viewBox="0 0 400 400"
                   className="pointer-events-none absolute inset-0 h-full w-full"
+                  preserveAspectRatio="xMidYMid meet"
                   aria-hidden="true"
                 >
-                  {/* Eye line */}
-                  <line
-                    x1="40"
-                    y1="198"
-                    x2="310"
-                    y2="198"
-                    stroke="rgba(251,191,36,0.85)"
-                    strokeWidth="2"
-                    strokeDasharray="8 6"
-                  />
-                  {/* Vertical center line */}
-                  <line
-                    x1="175"
-                    y1="15"
-                    x2="175"
-                    y2="435"
-                    stroke="rgba(52,211,153,0.45)"
-                    strokeWidth="1.5"
+                  {/* Passport 3.5:4.5 reference frame box */}
+                  <rect
+                    x="78"
+                    y="24"
+                    width="244"
+                    height="314"
+                    rx="10"
+                    fill="none"
+                    stroke="rgba(255,255,255,0.45)"
+                    strokeWidth="1.8"
                     strokeDasharray="6 6"
                   />
-                  {/* Head oval */}
-                  <ellipse
-                    cx="175"
-                    cy="210"
-                    rx="94"
-                    ry="135"
-                    fill="none"
-                    stroke="rgba(52,211,153,0.92)"
-                    strokeWidth="3"
-                    strokeDasharray="10 7"
+                  {/* Eye level guide */}
+                  <line
+                    x1="100"
+                    y1="162"
+                    x2="300"
+                    y2="162"
+                    stroke="rgba(251,191,36,0.85)"
+                    strokeWidth="1.8"
+                    strokeDasharray="6 5"
                   />
-                  {/* Shoulder hint curve */}
-                  <path
-                    d="M 45 440 Q 95 368 175 368 Q 255 368 305 440"
+                  {/* Comfortable head oval (fits easily at arm's length!) */}
+                  <ellipse
+                    cx="200"
+                    cy="172"
+                    rx="66"
+                    ry="92"
                     fill="none"
-                    stroke="rgba(125,211,252,0.8)"
+                    stroke="rgba(52,211,153,0.9)"
                     strokeWidth="2.5"
                     strokeDasharray="8 6"
+                  />
+                  {/* Shoulder hint */}
+                  <path
+                    d="M 102 332 Q 142 278 200 278 Q 258 278 298 332"
+                    fill="none"
+                    stroke="rgba(125,211,252,0.75)"
+                    strokeWidth="2"
+                    strokeDasharray="6 5"
                   />
                 </svg>
 
@@ -1056,7 +1391,28 @@ export function PassportStudioApp({
                 )}
               </div>
 
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+              {/* Optical/Digital Wide Zoom Slider if camera reports zoom capability */}
+              {cameraZoomRange && (
+                <div className="mt-3 flex items-center gap-3 rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2 text-xs">
+                  <span className="shrink-0 text-zinc-300">카메라 화각</span>
+                  <input
+                    type="range"
+                    min={cameraZoomRange.min}
+                    max={cameraZoomRange.max}
+                    step={0.1}
+                    value={cameraZoomRange.current}
+                    onChange={(e) =>
+                      void handleCameraZoomChange(Number(e.target.value))
+                    }
+                    className="w-full accent-emerald-400"
+                  />
+                  <span className="shrink-0 font-mono text-emerald-300">
+                    {cameraZoomRange.current.toFixed(1)}x
+                  </span>
+                </div>
+              )}
+
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                 <button
                   type="button"
                   onClick={() =>
@@ -1064,31 +1420,43 @@ export function PassportStudioApp({
                       prev === "user" ? "environment" : "user"
                     )
                   }
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/5 px-3.5 py-2.5 text-xs font-medium text-zinc-200 hover:bg-white/10"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/5 px-3 py-2.5 text-xs font-medium text-zinc-200 hover:bg-white/10"
                 >
                   <SwitchCamera className="h-4 w-4" />
                   <span>
-                    {cameraFacing === "user" ? "후면 카메라 전환" : "전면 카메라 전환"}
+                    {cameraFacing === "user" ? "후면 광각 전환" : "전면 셀카 전환"}
                   </span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setCountdown(3)}
                   disabled={countdown !== null}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-400 px-4 py-2.5 text-xs font-bold text-zinc-950 transition hover:bg-emerald-300 disabled:opacity-60"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-400 px-3.5 py-2.5 text-xs font-bold text-zinc-950 transition hover:bg-emerald-300 disabled:opacity-60"
                 >
                   <Camera className="h-4 w-4" />
-                  <span>3초 타이머 촬영</span>
+                  <span>3초 타이머</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCountdown(5)}
+                  disabled={countdown !== null}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-400/40 bg-cyan-500/15 px-3.5 py-2.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-60"
+                >
+                  <span>5초 (거치대/원거리)</span>
                 </button>
                 <button
                   type="button"
                   onClick={captureCameraFrame}
                   disabled={countdown !== null}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/40 bg-emerald-500/15 px-4 py-2.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-60"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/40 bg-emerald-500/15 px-3.5 py-2.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-60"
                 >
                   <span>즉시 촬영</span>
                 </button>
               </div>
+              <p className="mt-2.5 text-center text-[11px] text-zinc-400">
+                팁: 셀카 렌즈가 가까이서 왜곡된다면 휴대폰을 책상에 세워두고{" "}
+                <strong className="text-zinc-200">5초 타이머</strong>로 한 걸음 떨어져 찍으시면 사진관처럼 훨씬 자연스럽게 나옵니다.
+              </p>
             </div>
           )}
         </section>
@@ -1108,7 +1476,7 @@ export function PassportStudioApp({
       />
 
       {/* Step 2: Upload / Capture Dropzone when no photo is loaded yet */}
-      {!activeImg && !cameraOpen && (
+      {!originalImg && !cameraOpen && (
         <section className="mt-6">
           <div
             onDragOver={(e) => {
@@ -1130,8 +1498,11 @@ export function PassportStudioApp({
               2. 정면 인물 사진을 촬영하거나 불러오세요
             </h2>
             <p className="mt-2 max-w-lg break-keep text-xs leading-relaxed text-zinc-400">
-              어깨가 수평이고 정면을 바라본 밝은 사진일수록 통과율이 높아집니다.
-              JPG · PNG · WEBP (최대 15MB) 지원 · 업로드된 사진은 서버에 저장되지 않습니다.
+              촬영 또는 업로드 즉시{" "}
+              <strong className="text-emerald-300">
+                ① AI 자동 크기·중앙·수평 맞춤 → ② AI 순백색 배경 제거 → ③ 여권 안전 스튜디오 보정
+              </strong>
+              이 자동으로 적용됩니다. (JPG · PNG · WEBP 최대 15MB)
             </p>
 
             <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
@@ -1141,7 +1512,7 @@ export function PassportStudioApp({
                 className="inline-flex items-center gap-2 rounded-xl bg-emerald-400 px-5 py-3 text-sm font-bold text-zinc-950 transition hover:bg-emerald-300"
               >
                 <Camera className="h-4 w-4" />
-                <span>가이드 카메라로 바로 촬영</span>
+                <span>광각 가이드 카메라로 촬영</span>
               </button>
               <button
                 type="button"
@@ -1157,7 +1528,6 @@ export function PassportStudioApp({
               <p className="mt-4 text-xs text-rose-300">{bgError}</p>
             )}
 
-            {/* Official Spec Quick Checklist */}
             <div className="mt-8 w-full max-w-2xl rounded-2xl border border-white/10 bg-black/35 p-4 text-left">
               <p className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300">
                 <Info className="h-3.5 w-3.5" />
@@ -1176,10 +1546,10 @@ export function PassportStudioApp({
         </section>
       )}
 
-      {/* Step 3: Interactive Studio Editor (Visible once photo is loaded) */}
-      {activeImg && (
+      {/* Step 3: Interactive Studio Editor */}
+      {originalImg && (
         <section className="mt-6 grid gap-6 lg:grid-cols-12">
-          {/* Left Column: Live Canvas Preview + 4x6 Sheet Preview */}
+          {/* Left Column: Live Canvas Preview + 4x6 Print Sheet Preview */}
           <div className="space-y-5 lg:col-span-6">
             <div className="rounded-3xl border border-white/12 bg-[#0e1117] p-4 sm:p-5">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -1229,6 +1599,24 @@ export function PassportStudioApp({
                 </div>
               </div>
 
+              {/* Auto-Framing & Auto-Cutout Live Status Pill */}
+              {(autoFraming || removingBg || autoFrameStatus) && (
+                <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-emerald-400/25 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200">
+                  {autoFraming || removingBg ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  ) : (
+                    <ScanFace className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span>
+                    {removingBg && autoFraming
+                      ? "AI 자동 규격 맞춤 + 순백색 배경 제거 동시 처리 중..."
+                      : removingBg
+                        ? "AI 인물 배경 제거 처리 중..."
+                        : autoFrameStatus}
+                  </span>
+                </div>
+              )}
+
               {/* Interactive Draggable Portrait Canvas */}
               <div className="flex justify-center rounded-2xl bg-[#07090d] p-4">
                 <canvas
@@ -1246,7 +1634,7 @@ export function PassportStudioApp({
 
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
                 <span>
-                  사진을 손가락이나 마우스로 드래그해 얼굴 위치를 맞추세요. (규격선은 저장 파일에 포함되지 않습니다)
+                  손가락·마우스로 드래그해 미세 조정하세요. (저장 파일에는 규격선이 빠집니다)
                 </span>
                 {cutoutImg && (
                   <div className="inline-flex rounded-lg border border-white/15 bg-black/40 p-0.5">
@@ -1259,7 +1647,7 @@ export function PassportStudioApp({
                           : "text-zinc-400 hover:text-white"
                       }`}
                     >
-                      AI 배경 제거본
+                      AI 흰 배경본
                     </button>
                     <button
                       type="button"
@@ -1296,64 +1684,84 @@ export function PassportStudioApp({
                 />
               </div>
               <p className="mt-2.5 break-keep text-[11px] leading-relaxed text-zinc-400">
-                사진관 · 다이소 · 편의점 인화 키오스크에서{" "}
-                <strong className="text-zinc-200">
-                  4×6 인치 (10.2×15.2cm) · 이미지 풀(원본 비율/확대 없음)
-                </strong>
-                로 출력 후 회색 모서리 절단선에 맞춰 자르면 정확한 실물 규격(
-                {spec.physicalMm.width}×{spec.physicalMm.height}mm)이 됩니다.
+                다이소·사진관 <strong className="text-zinc-200">일반 4×6 인화</strong>용
+                미리보기입니다. 다이소 <strong className="text-cyan-300">2,000원 증명/여권 메뉴</strong>를
+                쓰실 때는 오른쪽 다운로드에서{" "}
+                <strong className="text-cyan-200">초고화질 1장 (600 DPI)</strong>을
+                사용하세요.
               </p>
             </div>
           </div>
 
-          {/* Right Column: AI Cutout, Lighting/Position Sliders, AI Inspector, Instant Downloads */}
+          {/* Right Column: Dual AI Cutout, Studio-Safe Retouch, Position/Tilt, AI Inspector, 3 Downloads */}
           <div className="space-y-5 lg:col-span-6">
-            {/* A. 0-Cost AI Portrait Background Removal */}
+            {/* A. Dual-Engine 0-Cost AI Background Removal */}
             <div className="rounded-3xl border border-emerald-400/25 bg-[#0f131a] p-5">
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <h3 className="flex items-center gap-1.5 text-sm font-bold text-white">
                     <Sparkles className="h-4 w-4 text-emerald-300" />
-                    <span>AI 인물 정밀 배경 제거 (0원)</span>
+                    <span>AI 인물 배경 제거 (0원 · 이중 엔진)</span>
                   </h3>
                   <p className="mt-1 text-xs text-zinc-400">
-                    인물 머리카락·어깨 경계를 분리하고 규격에 맞는 순백색(또는 단색) 배경으로 자동 교체합니다.
+                    사진을 올리면 자동으로 순백색 배경을 적용합니다. 필요 시 브라우저 즉시 누끼 또는 서버 정밀 누끼로 다시 실행할 수 있습니다.
                   </p>
                 </div>
                 {bgModelUsed && (
                   <span className="shrink-0 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-0.5 font-mono text-[10px] text-emerald-200">
-                    완료 · {bgModelUsed}
+                    적용됨 · {bgModelUsed}
                   </span>
                 )}
               </div>
 
-              <div className="mt-4 flex flex-wrap items-center gap-2.5">
+              <div className="mt-3.5 flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={handleRemoveBackground}
-                  disabled={removingBg || !originalFile}
-                  className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-400 px-4 py-3 text-xs font-bold text-zinc-950 transition hover:bg-emerald-300 disabled:opacity-60"
+                  onClick={() =>
+                    void executeBackgroundRemoval(
+                      originalImg,
+                      originalFile,
+                      photoSessionRef.current,
+                      "browser"
+                    )
+                  }
+                  disabled={removingBg}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-400 px-3.5 py-2.5 text-xs font-bold text-zinc-950 transition hover:bg-emerald-300 disabled:opacity-60"
                 >
                   {removingBg ? (
                     <>
                       <Loader2 className="h-4 w-4 animate-spin" />
-                      <span>AI 배경 제거 처리 중... (첫 실행 10~20초)</span>
+                      <span>배경 제거 중...</span>
                     </>
                   ) : (
                     <>
                       <Sparkles className="h-4 w-4" />
-                      <span>
-                        {cutoutImg
-                          ? "AI 배경 제거 다시 실행"
-                          : "원클릭 AI 순백색 배경 만들기"}
-                      </span>
+                      <span>즉시 브라우저 AI 배경 제거</span>
                     </>
                   )}
                 </button>
+
+                {bgEnv.rembgAvailable && originalFile && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void executeBackgroundRemoval(
+                        originalImg,
+                        originalFile,
+                        photoSessionRef.current,
+                        "server"
+                      )
+                    }
+                    disabled={removingBg}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-400/35 bg-emerald-500/12 px-3.5 py-2.5 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/20 disabled:opacity-60"
+                  >
+                    <span>서버 초정밀 누끼 (rembg)</span>
+                  </button>
+                )}
               </div>
 
               {/* Background Color Picker */}
-              <div className="mt-4 border-t border-white/10 pt-3.5">
+              <div className="mt-3.5 border-t border-white/10 pt-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-medium text-zinc-300">
                     배경 색상
@@ -1384,115 +1792,124 @@ export function PassportStudioApp({
                 </div>
               </div>
 
-              {/* Rembg Missing Notice (Graceful Fallback + CEO 1-Click Install Hint) */}
-              {(!bgEnv.rembgAvailable || bgError) && (
-                <div className="mt-3.5 rounded-2xl border border-amber-400/35 bg-amber-500/10 p-3.5 text-xs text-amber-100">
-                  <p className="font-semibold text-amber-200">
-                    {bgError ||
-                      "현재 서버에 무료 AI 배경 제거 패키지(rembg)가 설치 전 상태입니다."}
-                  </p>
-                  <p className="mt-1 text-[11px] text-amber-100/80">
-                    밝은 벽 앞에서 촬영한 사진은 배경 제거 없이도 규격 자르기·조명 보정·AI 검수·300 DPI 출력을 바로 이용하실 수 있습니다.
-                  </p>
-                  {isCeo && !bgEnv.rembgAvailable && (
-                    <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-amber-400/30 bg-black/45 px-3 py-2 font-mono text-[11px] text-emerald-200">
-                      <code className="truncate">{bgEnv.installHint}</code>
-                      <button
-                        type="button"
-                        onClick={handleCopyInstallHint}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-md bg-white/10 px-2 py-1 text-[10px] font-sans font-semibold text-white hover:bg-white/20"
-                      >
-                        {copiedHint ? (
-                          <>
-                            <Check className="h-3 w-3 text-emerald-300" />
-                            <span>복사됨</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="h-3 w-3" />
-                            <span>설치 명령 복사</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  )}
+              {bgError && (
+                <div className="mt-3 rounded-xl border border-rose-400/35 bg-rose-500/10 p-3 text-xs text-rose-200">
+                  {bgError}
+                </div>
+              )}
+
+              {/* Subtle CEO-only hint if Oracle server rembg isn't installed yet */}
+              {isCeo && !bgEnv.rembgAvailable && (
+                <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-black/35 px-3 py-2 text-[11px] text-zinc-400">
+                  <span className="truncate">
+                    CEO 참고: 브라우저 AI 누끼가 정상 작동 중입니다. 서버 초정밀 누끼(`rembg`) 추가 설치 명령:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCopyInstallHint}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md bg-white/10 px-2 py-1 text-[10px] font-semibold text-white hover:bg-white/20"
+                  >
+                    {copiedHint ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-300" />
+                        <span>복사됨</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        <span>명령 복사</span>
+                      </>
+                    )}
+                  </button>
                 </div>
               )}
             </div>
 
-            {/* B. Position, Zoom, Rotation & Studio Lighting Sliders */}
-            <div className="rounded-3xl border border-white/12 bg-[#0e1117] p-5">
-              <div className="mb-4 flex items-center justify-between gap-2">
-                <h3 className="flex items-center gap-1.5 text-sm font-bold text-white">
-                  <Sliders className="h-4 w-4 text-sky-300" />
-                  <span>구도 · 수평 · 스튜디오 조명 미세 조정</span>
-                </h3>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setTransform((prev) => ({ ...prev, flipX: !prev.flipX }))
-                    }
-                    className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-white/10"
-                  >
-                    <FlipHorizontal2 className="h-3.5 w-3.5" />
-                    <span>좌우 반전</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTransform(DEFAULT_TRANSFORM)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-white/10"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    <span>초기화</span>
-                  </button>
+            {/* B. Studio-Safe Portrait Retouching ("여권·증명사진 안전 포샵") */}
+            <div className="rounded-3xl border border-violet-400/25 bg-[#0f1119] p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="flex items-center gap-1.5 text-sm font-bold text-white">
+                    <Wand2 className="h-4 w-4 text-violet-300" />
+                    <span>스튜디오 안전 포샵 (자연 보정)</span>
+                  </h3>
+                  <p className="mt-0.5 text-[11px] text-zinc-400">
+                    외교부 전자여권 안면인식을 해치는 얼굴 변형 없이, 피부결·그림자·조명만 사진관처럼 정돈합니다.
+                  </p>
                 </div>
               </div>
 
-              <div className="grid gap-3.5 sm:grid-cols-2">
+              {/* 3 One-Tap Presets */}
+              <div className="mt-3 grid grid-cols-3 gap-2">
+                {RETOUCH_PRESET_LIST.map((preset) => {
+                  const selected = retouchPreset === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => applyPreset(preset.id)}
+                      className={`rounded-xl border px-2.5 py-2 text-left transition ${
+                        selected
+                          ? "border-violet-400 bg-violet-500/20 text-white"
+                          : "border-white/10 bg-white/[0.03] text-zinc-300 hover:border-white/25"
+                      }`}
+                    >
+                      <span className="block text-[11px] font-bold">
+                        {preset.label}
+                      </span>
+                      <span className="mt-0.5 block text-[10px] text-zinc-400">
+                        {preset.badge}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Fine-tune Retouch Sliders */}
+              <div className="mt-4 grid gap-3 sm:grid-cols-2">
                 <label className="block text-xs">
                   <div className="mb-1 flex justify-between text-zinc-300">
-                    <span>확대 / 축소</span>
-                    <span className="font-mono text-emerald-300">
-                      {Math.round(transform.zoom * 100)}%
+                    <span>피부 결 자연 정돈</span>
+                    <span className="font-mono text-violet-300">
+                      {retouch.skinSmooth}
                     </span>
                   </div>
                   <input
                     type="range"
-                    min={0.5}
-                    max={2.6}
-                    step={0.02}
-                    value={transform.zoom}
+                    min={0}
+                    max={70}
+                    step={2}
+                    value={retouch.skinSmooth}
                     onChange={(e) =>
-                      setTransform((p) => ({
+                      setRetouch((p) => ({
                         ...p,
-                        zoom: Number(e.target.value),
+                        skinSmooth: Number(e.target.value),
                       }))
                     }
-                    className="w-full accent-emerald-400"
+                    className="w-full accent-violet-400"
                   />
                 </label>
 
                 <label className="block text-xs">
                   <div className="mb-1 flex justify-between text-zinc-300">
-                    <span>수평 기울기</span>
-                    <span className="font-mono text-emerald-300">
-                      {transform.rotation > 0 ? `+${transform.rotation}` : transform.rotation}°
+                    <span>얼굴 그림자 완화 (필라이트)</span>
+                    <span className="font-mono text-violet-300">
+                      {retouch.shadowLift}
                     </span>
                   </div>
                   <input
                     type="range"
-                    min={-10}
-                    max={10}
-                    step={0.5}
-                    value={transform.rotation}
+                    min={0}
+                    max={60}
+                    step={2}
+                    value={retouch.shadowLift}
                     onChange={(e) =>
-                      setTransform((p) => ({
+                      setRetouch((p) => ({
                         ...p,
-                        rotation: Number(e.target.value),
+                        shadowLift: Number(e.target.value),
                       }))
                     }
-                    className="w-full accent-emerald-400"
+                    className="w-full accent-violet-400"
                   />
                 </label>
 
@@ -1542,11 +1959,11 @@ export function PassportStudioApp({
                   />
                 </label>
 
-                <label className="block text-xs sm:col-span-2">
+                <label className="block text-xs">
                   <div className="mb-1 flex justify-between text-zinc-300">
-                    <span>스튜디오 피부톤 보정 (과도한 보정은 반려될 수 있음)</span>
+                    <span>피부톤 화사함</span>
                     <span className="font-mono text-amber-300">
-                      {transform.warmth}
+                      {retouch.warmth}
                     </span>
                   </div>
                   <input
@@ -1554,9 +1971,9 @@ export function PassportStudioApp({
                     min={0}
                     max={20}
                     step={1}
-                    value={transform.warmth}
+                    value={retouch.warmth}
                     onChange={(e) =>
-                      setTransform((p) => ({
+                      setRetouch((p) => ({
                         ...p,
                         warmth: Number(e.target.value),
                       }))
@@ -1564,10 +1981,130 @@ export function PassportStudioApp({
                     className="w-full accent-amber-400"
                   />
                 </label>
+
+                <div className="flex items-center justify-between rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-xs">
+                  <span className="text-zinc-300">실내 누런빛 자동 제거</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setRetouch((p) => ({
+                        ...p,
+                        autoWhiteBalance: !p.autoWhiteBalance,
+                      }))
+                    }
+                    className={`rounded-full px-3 py-1 text-[11px] font-bold transition ${
+                      retouch.autoWhiteBalance
+                        ? "bg-emerald-400 text-zinc-950"
+                        : "bg-white/10 text-zinc-400"
+                    }`}
+                  >
+                    {retouch.autoWhiteBalance ? "ON" : "OFF"}
+                  </button>
+                </div>
               </div>
             </div>
 
-            {/* C. AI 7-Point Official Compliance Inspector */}
+            {/* C. Position, Zoom & Auto-Frame Controls */}
+            <div className="rounded-3xl border border-white/12 bg-[#0e1117] p-5">
+              <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+                <h3 className="flex items-center gap-1.5 text-sm font-bold text-white">
+                  <Sliders className="h-4 w-4 text-sky-300" />
+                  <span>크기 · 수평 각도 미세 조정</span>
+                </h3>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={autoFraming}
+                    onClick={() =>
+                      void executeAutoFrame(
+                        originalImg,
+                        spec,
+                        photoSessionRef.current
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-60"
+                  >
+                    {autoFraming ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <ScanFace className="h-3.5 w-3.5" />
+                    )}
+                    <span>AI 자동 규격 맞춤</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTransform((prev) => ({ ...prev, flipX: !prev.flipX }))
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-white/10"
+                  >
+                    <FlipHorizontal2 className="h-3.5 w-3.5" />
+                    <span>좌우 반전</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTransform(DEFAULT_TRANSFORM)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-white/10"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>초기화</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid gap-3.5 sm:grid-cols-2">
+                <label className="block text-xs">
+                  <div className="mb-1 flex justify-between text-zinc-300">
+                    <span>확대 / 축소 (최소 40%)</span>
+                    <span className="font-mono text-emerald-300">
+                      {Math.round(transform.zoom * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.4}
+                    max={2.6}
+                    step={0.02}
+                    value={transform.zoom}
+                    onChange={(e) =>
+                      setTransform((p) => ({
+                        ...p,
+                        zoom: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full accent-emerald-400"
+                  />
+                </label>
+
+                <label className="block text-xs">
+                  <div className="mb-1 flex justify-between text-zinc-300">
+                    <span>수평 기울기</span>
+                    <span className="font-mono text-emerald-300">
+                      {transform.rotation > 0
+                        ? `+${transform.rotation}`
+                        : transform.rotation}
+                      °
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-10}
+                    max={10}
+                    step={0.5}
+                    value={transform.rotation}
+                    onChange={(e) =>
+                      setTransform((p) => ({
+                        ...p,
+                        rotation: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full accent-emerald-400"
+                  />
+                </label>
+              </div>
+            </div>
+
+            {/* D. AI 7-Point Official Compliance Inspector */}
             <div className="rounded-3xl border border-sky-400/25 bg-[#0e121a] p-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -1576,7 +2113,7 @@ export function PassportStudioApp({
                     <span>외교부 · 대사관 7대 반려 위험 AI 검수</span>
                   </h3>
                   <p className="mt-1 text-xs text-zinc-400">
-                    배경 균일성, 머리 비율, 정면 응시, 무표정, 눈·안경 반사, 흰 옷 경계, 선명도를 실제 사진으로 진단합니다.
+                    완성 사진을 실제 눈으로 검수해 통과 가능성과 보완 팁을 알려드립니다.
                   </p>
                 </div>
 
@@ -1589,7 +2126,7 @@ export function PassportStudioApp({
                   {inspecting ? (
                     <>
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      <span>7대 규격 AI 검수 중...</span>
+                      <span>7대 규격 검수 중...</span>
                     </>
                   ) : (
                     <>
@@ -1599,12 +2136,6 @@ export function PassportStudioApp({
                   )}
                 </button>
               </div>
-
-              {!geminiReady && (
-                <p className="mt-3 text-xs text-amber-300">
-                  서버에 GEMINI_API_KEY가 설정되어 있지 않아 AI 검수가 비활성화되어 있습니다.
-                </p>
-              )}
 
               {inspectError && (
                 <div className="mt-3 rounded-xl border border-rose-400/35 bg-rose-500/10 p-3 text-xs text-rose-200">
@@ -1684,56 +2215,82 @@ export function PassportStudioApp({
               )}
             </div>
 
-            {/* D. 300 DPI Official File Downloads (Online + 4x6 Print Sheet) */}
-            <div className="rounded-3xl border border-white/15 bg-gradient-to-br from-[#121620] to-[#0c0f15] p-5">
+            {/* E. 3 Official File Downloads (Gov24 + Daiso 2,000-won Menu + 4x6 Print Sheet) */}
+            <div className="rounded-3xl border border-cyan-400/30 bg-gradient-to-br from-[#121723] to-[#0c0f15] p-5">
               <h3 className="text-sm font-bold text-white">
-                3. 300 DPI 공식 규격 파일 다운로드 (무료)
+                3. 다이소 · 정부24 공식 규격 파일 다운로드 (무료)
               </h3>
               <p className="mt-1 text-xs text-zinc-400">
-                모든 JPG 파일에는 정부24 · 대사관 포털이 요구하는{" "}
-                <strong className="text-emerald-300">300 DPI JFIF 헤더</strong>가
-                자동 기록되며, 가이드선은 깔끔히 제거되어 저장됩니다.
+                모든 파일에는 <strong className="text-emerald-300">300/600 DPI JFIF 헤더</strong>가
+                자동 기록되며, 가이드선은 제거되어 저장됩니다.
               </p>
 
-              <div className="mt-4 grid gap-3 sm:grid-cols-2">
+              <div className="mt-4 grid gap-2.5">
+                {/* 1. Daiso 2,000-won Kiosk High-Res 1-Cut (600 DPI) */}
                 <button
                   type="button"
-                  onClick={handleExportOnlineJpeg}
+                  onClick={handleExportDaisoHighResSingle}
                   disabled={exportingType !== null}
-                  className="flex flex-col items-start rounded-2xl bg-white p-4 text-left text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-60"
+                  className="flex items-center justify-between gap-3 rounded-2xl bg-cyan-400 p-4 text-left text-zinc-950 transition hover:bg-cyan-300 disabled:opacity-60"
                 >
-                  <span className="inline-flex items-center gap-1.5 text-xs font-extrabold">
-                    {exportingType === "online" ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <Download className="h-4 w-4" />
-                    )}
-                    <span>온라인 제출용 1장 (JPG)</span>
-                  </span>
-                  <span className="mt-1 font-mono text-[11px] text-zinc-700">
-                    {spec.onlinePx.width}×{spec.onlinePx.height}px ·{" "}
-                    {spec.maxOnlineKb}KB 이하 · 300 DPI
-                  </span>
+                  <div>
+                    <span className="inline-flex items-center gap-1.5 text-xs font-extrabold">
+                      {exportingType === "daiso" ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Printer className="h-4 w-4" />
+                      )}
+                      <span>다이소 2,000원 「증명/여권 메뉴」용 초고화질 1장 (JPG)</span>
+                    </span>
+                    <span className="mt-1 block font-mono text-[11px] text-zinc-800">
+                      {spec.highResPx.width}×{spec.highResPx.height}px · 600 DPI · 다이소 기기가 자동 8분할 인화
+                    </span>
+                  </div>
+                  <Download className="h-4 w-4 shrink-0" />
                 </button>
 
-                <button
-                  type="button"
-                  onClick={handleExportPrintSheet4x6}
-                  disabled={exportingType !== null}
-                  className="flex flex-col items-start rounded-2xl border border-emerald-400/45 bg-emerald-500/18 p-4 text-left text-emerald-100 transition hover:bg-emerald-500/28 disabled:opacity-60"
-                >
-                  <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-emerald-200">
-                    {exportingType === "sheet" ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <Printer className="h-4 w-4" />
-                    )}
-                    <span>4×6 인화지 {cutCount}장 배치 (JPG)</span>
-                  </span>
-                  <span className="mt-1 font-mono text-[11px] text-emerald-200/80">
-                    1800×1200px · 재단선 포함 · 300 DPI
-                  </span>
-                </button>
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  {/* 2. Online Portal Submission (Gov24 / DS-160, 300 DPI) */}
+                  <button
+                    type="button"
+                    onClick={handleExportOnlineJpeg}
+                    disabled={exportingType !== null}
+                    className="flex flex-col items-start rounded-2xl bg-white p-4 text-left text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-60"
+                  >
+                    <span className="inline-flex items-center gap-1.5 text-xs font-extrabold">
+                      {exportingType === "online" ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Download className="h-4 w-4" />
+                      )}
+                      <span>정부24 · 온라인 제출용 1장</span>
+                    </span>
+                    <span className="mt-1 font-mono text-[11px] text-zinc-700">
+                      {spec.onlinePx.width}×{spec.onlinePx.height}px ·{" "}
+                      {spec.maxOnlineKb}KB 이하 · 300 DPI
+                    </span>
+                  </button>
+
+                  {/* 3. 4x6 General Photo Print Sheet (8 cuts / 2 cuts, 300 DPI) */}
+                  <button
+                    type="button"
+                    onClick={handleExportPrintSheet4x6}
+                    disabled={exportingType !== null}
+                    className="flex flex-col items-start rounded-2xl border border-emerald-400/45 bg-emerald-500/18 p-4 text-left text-emerald-100 transition hover:bg-emerald-500/28 disabled:opacity-60"
+                  >
+                    <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-emerald-200">
+                      {exportingType === "sheet" ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Printer className="h-4 w-4" />
+                      )}
+                      <span>다이소 · 사진관 4×6 {cutCount}장 배치</span>
+                    </span>
+                    <span className="mt-1 font-mono text-[11px] text-emerald-200/80">
+                      1800×1200px · 재단선 포함 · 300 DPI
+                    </span>
+                  </button>
+                </div>
               </div>
 
               {exportNotice && (
@@ -1741,6 +2298,23 @@ export function PassportStudioApp({
                   {exportNotice}
                 </p>
               )}
+
+              {/* Practical Daiso Kiosk Printing Mini-Guide */}
+              <div className="mt-3.5 rounded-2xl border border-white/10 bg-black/35 p-3.5 text-[11px] leading-relaxed text-zinc-300">
+                <p className="font-semibold text-cyan-300">
+                  다이소 사진 인화기(폴라폴라) 현장 인화 가이드
+                </p>
+                <ul className="mt-1.5 space-y-1 text-zinc-400">
+                  <li>
+                    • <strong className="text-zinc-200">증명/여권 메뉴 (2,000원)</strong>: 위{" "}
+                    <strong className="text-cyan-200">초고화질 1장(600 DPI)</strong>을 올리면 기기가 여권 규격 8장으로 자동 인쇄합니다.
+                  </li>
+                  <li>
+                    • <strong className="text-zinc-200">일반 4×6 인화 메뉴</strong>: 위{" "}
+                    <strong className="text-emerald-200">4×6 {cutCount}장 배치(300 DPI)</strong>를 일반 사진 1장으로 선택하고 <strong className="text-zinc-200">원본 비율(확대 없음)</strong>로 뽑아 재단선에 맞춰 자르세요.
+                  </li>
+                </ul>
+              </div>
             </div>
           </div>
         </section>

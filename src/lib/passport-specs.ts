@@ -169,6 +169,100 @@ export interface PassportInspectionReport {
   modelUsed: string;
 }
 
+export interface PassportFaceLandmarks {
+  /** Normalized 0..1 coordinates on the source portrait image */
+  crownY: number;
+  chinY: number;
+  faceCenterX: number;
+  leftEye?: { x: number; y: number };
+  rightEye?: { x: number; y: number };
+  confidence?: number;
+  modelUsed?: string;
+}
+
+export interface AutoFrameResult {
+  offsetX: number;
+  offsetY: number;
+  zoom: number;
+  rotation: number;
+}
+
+/**
+ * Computes exact pan/zoom/tilt transform so the detected face matches the spec's
+ * official crown-to-chin ratio, horizontal center, and leveled eye line.
+ */
+export function computeAutoFrameTransform(params: {
+  landmarks: PassportFaceLandmarks;
+  imgWidth: number;
+  imgHeight: number;
+  spec: PassportPhotoSpec;
+  flipX?: boolean;
+}): AutoFrameResult {
+  const { landmarks, imgWidth, imgHeight, spec, flipX = false } = params;
+  const W = spec.onlinePx.width;
+  const H = spec.onlinePx.height;
+
+  if (imgWidth <= 0 || imgHeight <= 0 || W <= 0 || H <= 0) {
+    return { offsetX: 0, offsetY: 0, zoom: 1, rotation: 0 };
+  }
+
+  const crownY = Math.max(0, Math.min(0.85, landmarks.crownY));
+  const chinY = Math.max(crownY + 0.12, Math.min(1, landmarks.chinY));
+  const rawCenterX = Math.max(0.05, Math.min(0.95, landmarks.faceCenterX));
+  const faceCenterX = flipX ? 1 - rawCenterX : rawCenterX;
+
+  // 1. Auto-level head tilt using eye line
+  let rotation = 0;
+  if (landmarks.leftEye && landmarks.rightEye) {
+    const eA = flipX
+      ? { x: 1 - landmarks.leftEye.x, y: landmarks.leftEye.y }
+      : landmarks.leftEye;
+    const eB = flipX
+      ? { x: 1 - landmarks.rightEye.x, y: landmarks.rightEye.y }
+      : landmarks.rightEye;
+    const left = eA.x <= eB.x ? eA : eB;
+    const right = eA.x <= eB.x ? eB : eA;
+    const edx = (right.x - left.x) * imgWidth;
+    const edy = (right.y - left.y) * imgHeight;
+    if (edx > 4) {
+      const tiltDeg = (Math.atan2(edy, edx) * 180) / Math.PI;
+      if (Math.abs(tiltDeg) >= 0.8) {
+        // Round to nearest 0.5 degree within safe [-10, 10] bounds
+        rotation = Math.max(
+          -10,
+          Math.min(10, Math.round(-tiltDeg * 2) / 2)
+        );
+      }
+    }
+  }
+
+  // 2. Auto-zoom so crown-to-chin fills official target ratio
+  const targetCrownY = (spec.guides.crownMinY + spec.guides.crownMaxY) / 2;
+  const targetChinY = (spec.guides.chinMinY + spec.guides.chinMaxY) / 2;
+  const targetHeadFrac = Math.max(0.4, targetChinY - targetCrownY);
+  const targetMidY = (targetCrownY + targetChinY) / 2;
+
+  const headFracImg = Math.max(0.12, Math.min(0.95, chinY - crownY));
+  const coverScale = Math.max(W / imgWidth, H / imgHeight);
+  const rawZoom = (targetHeadFrac * H) / (headFracImg * imgHeight * coverScale);
+  const zoom = Math.max(0.4, Math.min(2.6, Math.round(rawZoom * 100) / 100));
+
+  // 3. Auto-pan so head midpoint lands on target center after rotation
+  const drawW = imgWidth * coverScale * zoom;
+  const drawH = imgHeight * coverScale * zoom;
+  const headMidY = (crownY + chinY) / 2;
+  const dx = (faceCenterX - 0.5) * drawW;
+  const dy = (headMidY - 0.5) * drawH;
+  const rad = (rotation * Math.PI) / 180;
+  const rx = dx * Math.cos(rad) - dy * Math.sin(rad);
+  const ry = dx * Math.sin(rad) + dy * Math.cos(rad);
+
+  const offsetX = Math.max(-0.8, Math.min(0.8, -rx / W));
+  const offsetY = Math.max(-0.8, Math.min(0.8, targetMidY - 0.5 - ry / H));
+
+  return { offsetX, offsetY, zoom, rotation };
+}
+
 /**
  * Patches the JPEG JFIF APP0 header so strict government & visa portals detect
  * exact 300 DPI (or requested DPI) print resolution instead of browser default 72/96 DPI.
