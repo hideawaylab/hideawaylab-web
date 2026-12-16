@@ -38,6 +38,7 @@ import {
   Users,
 } from "lucide-react";
 import { BrandMark } from "@/components/Navbar";
+import { NavbarQuickTabs } from "@/components/NavbarQuickTabs";
 import { logoutAction } from "@/app/workspace/actions";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { YoutubeStudioPanel } from "./YoutubeStudioPanel";
@@ -723,6 +724,7 @@ export function ProjectDetailWorkspace({
             </Link>
           </div>
         </div>
+        <NavbarQuickTabs />
       </header>
 
       <main className="mx-auto max-w-6xl space-y-6 px-6 py-8">

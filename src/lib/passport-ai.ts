@@ -53,11 +53,20 @@ export function checkPassportRateLimit(
   return { allowed: true, remaining: Math.max(0, limitPerHour - recent.length) };
 }
 
+// In-memory cache so navigating to /passport never blocks on Python startup
+let cachedBgEnv: { value: PassportBgEnvironment; checkedAt: number } | null =
+  null;
+const BG_ENV_CACHE_TTL_MS = 10 * 60 * 1000;
+
 async function detectPythonWithRembg(): Promise<string | null> {
-  const candidates = process.platform === "win32" ? ["python", "py"] : ["python3", "python"];
+  const candidates =
+    process.platform === "win32" ? ["python", "py"] : ["python3", "python"];
+  // Use lightweight importlib.util.find_spec (~30ms) instead of importing full onnxruntime/rembg (~5s)
+  const probe =
+    "import importlib.util, sys; sys.exit(0 if (importlib.util.find_spec('rembg') and importlib.util.find_spec('PIL')) else 1)";
   for (const cmd of candidates) {
     try {
-      await execFileAsync(cmd, ["-c", "import rembg, PIL"], { timeout: 6000 });
+      await execFileAsync(cmd, ["-c", probe], { timeout: 3000 });
       return cmd;
     } catch {
       continue;
@@ -66,13 +75,33 @@ async function detectPythonWithRembg(): Promise<string | null> {
   return null;
 }
 
-export async function checkPassportBgEnv(): Promise<PassportBgEnvironment> {
-  const pythonCmd = await detectPythonWithRembg();
+export function getCachedPassportBgEnv(): PassportBgEnvironment {
+  if (cachedBgEnv) return cachedBgEnv.value;
   return {
+    rembgAvailable: false,
+    pythonCmd: null,
+    installHint: INSTALL_HINT,
+  };
+}
+
+export async function checkPassportBgEnv(
+  forceRefresh = false
+): Promise<PassportBgEnvironment> {
+  if (
+    !forceRefresh &&
+    cachedBgEnv &&
+    Date.now() - cachedBgEnv.checkedAt < BG_ENV_CACHE_TTL_MS
+  ) {
+    return cachedBgEnv.value;
+  }
+  const pythonCmd = await detectPythonWithRembg();
+  const value: PassportBgEnvironment = {
     rembgAvailable: Boolean(pythonCmd),
     pythonCmd,
     installHint: INSTALL_HINT,
   };
+  cachedBgEnv = { value, checkedAt: Date.now() };
+  return value;
 }
 
 /**

@@ -9,7 +9,7 @@ import {
   Lock,
   ShieldAlert,
 } from "lucide-react";
-import { BrandMark } from "@/components/Navbar";
+import { BrandMark, Navbar } from "@/components/Navbar";
 import { GuestStartButton } from "@/components/GuestStartButton";
 import { siteConfig } from "@/config/site";
 import { loginAction, type LoginActionState } from "@/app/workspace/actions";
@@ -45,11 +45,13 @@ export function WorkspaceLoginForm({
   }
 
   return (
-    <div className="relative flex min-h-screen flex-col items-center justify-center bg-[#090a0c] px-6 py-12 text-zinc-100">
+    <div className="relative flex min-h-screen flex-col bg-[#090a0c] text-zinc-100">
       <div className="pointer-events-none fixed inset-0 bg-studio-grid opacity-50" />
       <div className="pointer-events-none fixed inset-0 radial-glow" />
+      <Navbar />
 
-      <div className="relative z-10 w-full max-w-md">
+      <div className="relative z-10 flex flex-1 flex-col items-center justify-center px-6 py-12">
+      <div className="w-full max-w-md">
         <Link
           href="/"
           className="mb-6 inline-flex items-center gap-2 text-xs text-zinc-400 transition hover:text-white"
@@ -168,6 +170,7 @@ export function WorkspaceLoginForm({
             </p>
           </div>
         </div>
+      </div>
       </div>
     </div>
   );

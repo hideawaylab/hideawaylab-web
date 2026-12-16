@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -28,6 +28,7 @@ import {
   Zap,
 } from "lucide-react";
 import { BrandMark } from "@/components/Navbar";
+import { NavbarQuickTabs } from "@/components/NavbarQuickTabs";
 import { logoutAction } from "@/app/workspace/actions";
 import { ProjectDetailWorkspace } from "./ProjectDetailWorkspace";
 import { isPaidModelId, type ProviderStatusInfo } from "@/lib/ai-providers";
@@ -158,6 +159,14 @@ export function WorkspaceDashboard({
   const [category, setCategory] = useState<TaskCategory>(
     initialPipeline === "youtube" ? "유튜브 · 영상 제작" : "앱 · 서비스 개발"
   );
+
+  // Sync active pipeline smoothly when switching top quick-tabs (/workspace?pipeline=app <-> youtube)
+  useEffect(() => {
+    setProjectType(initialPipeline === "youtube" ? "youtube" : "app");
+    setCategory(
+      initialPipeline === "youtube" ? "유튜브 · 영상 제작" : "앱 · 서비스 개발"
+    );
+  }, [initialPipeline]);
   const [directive, setDirective] = useState("");
   const [collabMode, setCollabMode] = useState<TaskMode>("fast");
   const [leaderModel, setLeaderModel] = useState<LeaderModelId>(
@@ -465,6 +474,7 @@ export function WorkspaceDashboard({
             </Link>
           </div>
         </div>
+        <NavbarQuickTabs />
       </header>
 
       <main className="mx-auto max-w-6xl space-y-6 px-6 py-8">

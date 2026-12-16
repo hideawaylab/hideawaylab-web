@@ -1,7 +1,8 @@
 "use client";
 
+import { Suspense } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import {
   Camera,
   ChefHat,
@@ -15,8 +16,7 @@ const QUICK_TABS = [
   {
     href: "/",
     label: "홈 허브",
-    group: "core",
-    match: (p: string) => p === "/",
+    match: (p: string, _pipeline: string | null) => p === "/",
     icon: Home,
     activeClass: "border-white/30 bg-white/12 text-white",
     idleClass: "text-zinc-400 hover:text-white",
@@ -25,7 +25,6 @@ const QUICK_TABS = [
     href: "/passport",
     label: "여권사진 AI",
     badge: "APP",
-    group: "app",
     match: (p: string) => p.startsWith("/passport"),
     icon: Camera,
     activeClass: "border-cyan-400/50 bg-cyan-500/18 text-cyan-200",
@@ -35,7 +34,6 @@ const QUICK_TABS = [
     href: "/stepcook",
     label: "스텝쿡 레시피",
     badge: "APP",
-    group: "app",
     match: (p: string) => p.startsWith("/stepcook"),
     icon: ChefHat,
     activeClass: "border-emerald-400/50 bg-emerald-500/18 text-emerald-200",
@@ -44,25 +42,24 @@ const QUICK_TABS = [
   {
     href: "/workspace?pipeline=app",
     label: "앱 개발 스튜디오",
-    group: "pipeline",
-    match: (p: string) => p.startsWith("/workspace"),
+    match: (p: string, pipeline: string | null) =>
+      p.startsWith("/workspace") && pipeline !== "youtube",
     icon: Rocket,
-    activeClass: "border-emerald-400/40 bg-emerald-500/12 text-emerald-200",
+    activeClass: "border-emerald-400/45 bg-emerald-500/15 text-emerald-200",
     idleClass: "text-zinc-300 hover:bg-white/6 hover:text-emerald-200",
   },
   {
     href: "/workspace?pipeline=youtube",
     label: "유튜브 제작",
-    group: "pipeline",
-    match: () => false,
+    match: (p: string, pipeline: string | null) =>
+      p.startsWith("/workspace") && pipeline === "youtube",
     icon: Clapperboard,
-    activeClass: "border-rose-400/40 bg-rose-500/15 text-rose-200",
+    activeClass: "border-rose-400/45 bg-rose-500/18 text-rose-200",
     idleClass: "text-zinc-300 hover:bg-rose-500/10 hover:text-rose-200",
   },
   {
     href: "/history",
     label: "히스토리",
-    group: "core",
     match: (p: string) => p.startsWith("/history"),
     icon: History,
     activeClass: "border-sky-400/40 bg-sky-500/15 text-sky-200",
@@ -70,15 +67,17 @@ const QUICK_TABS = [
   },
 ] as const;
 
-export function NavbarQuickTabs() {
+function NavbarQuickTabsInner() {
   const pathname = usePathname() || "/";
+  const searchParams = useSearchParams();
+  const pipeline = searchParams?.get("pipeline") ?? null;
 
   return (
     <div className="border-t border-white/8 bg-[#0b0d11]/90">
       <div className="mx-auto flex max-w-6xl items-center gap-1.5 overflow-x-auto px-4 py-2 sm:px-6">
         {QUICK_TABS.map((tab) => {
           const Icon = tab.icon;
-          const active = tab.match(pathname);
+          const active = tab.match(pathname, pipeline);
           return (
             <Link
               key={tab.href}
@@ -101,5 +100,17 @@ export function NavbarQuickTabs() {
         })}
       </div>
     </div>
+  );
+}
+
+export function NavbarQuickTabs() {
+  return (
+    <Suspense
+      fallback={
+        <div className="h-[46px] border-t border-white/8 bg-[#0b0d11]/90" />
+      }
+    >
+      <NavbarQuickTabsInner />
+    </Suspense>
   );
 }

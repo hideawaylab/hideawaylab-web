@@ -4,7 +4,7 @@ import { Footer } from "@/components/Footer";
 import { PassportStudioApp } from "@/components/passport/PassportStudioApp";
 import { getWorkspaceActor } from "@/lib/auth";
 import { isGeminiConfigured } from "@/lib/ai-orchestrator";
-import { checkPassportBgEnv } from "@/lib/passport-ai";
+import { getCachedPassportBgEnv } from "@/lib/passport-ai";
 
 export const dynamic = "force-dynamic";
 
@@ -16,10 +16,9 @@ export const metadata: Metadata = {
 };
 
 export default async function PassportStudioPage() {
-  const [bgEnv, actor] = await Promise.all([
-    checkPassportBgEnv(),
-    getWorkspaceActor(),
-  ]);
+  // Never block page navigation on spawning a Python subprocess; client refreshes env asynchronously.
+  const bgEnv = getCachedPassportBgEnv();
+  const actor = await getWorkspaceActor();
   const geminiReady = isGeminiConfigured();
   const isCeo = actor?.kind === "ceo";
 

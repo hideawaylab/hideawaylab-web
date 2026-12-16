@@ -390,8 +390,23 @@ export function PassportStudioApp({
   const [autoFraming, setAutoFraming] = useState<boolean>(false);
   const [autoFrameStatus, setAutoFrameStatus] = useState<string | null>(null);
 
-  // Dual-engine background removal status
+  // Dual-engine background removal status (silently refreshed after instant page render)
   const [bgEnv, setBgEnv] = useState<PassportBgEnvironment>(initialBgEnv);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetch("/api/passport/remove-bg", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { env?: PassportBgEnvironment } | null) => {
+        if (!cancelled && data?.env) {
+          setBgEnv(data.env);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [removingBg, setRemovingBg] = useState<boolean>(false);
   const [bgError, setBgError] = useState<string | null>(null);
   const [copiedHint, setCopiedHint] = useState<boolean>(false);
