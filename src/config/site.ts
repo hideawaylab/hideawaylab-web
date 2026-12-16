@@ -60,8 +60,19 @@ export const siteConfig = {
       href: "/passport",
     },
     {
+      id: "stepcook",
+      code: "APP · 02",
+      name: "StepCook — 순차적 스마트 레시피",
+      tagline: "유튜브·웹·사진 AI 레시피 추출 & 클라우드 보관함",
+      description:
+        "유튜브 링크, 블로그 URL, 요리책 사진에서 AI가 재료와 단계별 타이머를 자동 추출해 오라클 서버 DB에 영구 보관하고, 인분 자동 환산·음성 안내·앱 설치(PWA)까지 지원하는 2호 플래그십 웹앱입니다.",
+      status: "진행 중",
+      tags: ["PWA", "SQLite DB", "AI Recipe Extractor", "Step Timer"],
+      href: "/stepcook",
+    },
+    {
       id: "app-02",
-      code: "BIZ · 02",
+      code: "BIZ · 03",
       name: "Revenue & Business Experiments",
       tagline: "마이크로 SaaS · 자동화 · 수익화 비즈니스 실험",
       description:
