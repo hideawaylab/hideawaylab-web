@@ -24,6 +24,7 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
+  Trash2,
   X,
   Zap,
 } from "lucide-react";
@@ -191,6 +192,8 @@ export function WorkspaceDashboard({
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([]);
+  const [isDeletingTasks, setIsDeletingTasks] = useState(false);
 
   // If preview mode opened a card, render the full-width detail view
   if (!isAuthenticated && previewOpenTaskId) {
@@ -208,6 +211,48 @@ export function WorkspaceDashboard({
       );
     }
   }
+
+  const toggleSelectTask = (taskId: string) => {
+    setSelectedTaskIds((prev) =>
+      prev.includes(taskId)
+        ? prev.filter((id) => id !== taskId)
+        : [...prev, taskId]
+    );
+  };
+
+  const handleDeleteTasks = async (ids: string[]) => {
+    if (!isAuthenticated || ids.length === 0 || isDeletingTasks) return;
+    const confirmMsg =
+      ids.length === 1
+        ? `선택한 프로젝트(${ids[0]})와 내부 대화·생성물을 삭제할까요?`
+        : `선택한 프로젝트 ${ids.length}건과 내부 대화·생성물을 모두 삭제할까요?`;
+    if (!window.confirm(confirmMsg)) return;
+
+    setIsDeletingTasks(true);
+    setActionError(null);
+    try {
+      const res = await fetch("/api/workspace/tasks", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok) {
+        setActionError(data.error ?? "프로젝트 삭제에 실패했습니다.");
+        return;
+      }
+      const deletedSet = new Set(ids);
+      setTasks((prev) => prev.filter((t) => !deletedSet.has(t.id)));
+      setSelectedTaskIds((prev) => prev.filter((id) => !deletedSet.has(id)));
+    } catch {
+      setActionError("프로젝트 삭제 중 네트워크 오류가 발생했습니다.");
+    } finally {
+      setIsDeletingTasks(false);
+    }
+  };
 
   const isPaidModeSelected =
     isCeo && (isPaidModelId(leaderModel) || isPaidModelId(workerModel));
@@ -1094,47 +1139,86 @@ export function WorkspaceDashboard({
             </div>
           </div>
 
-          {/* Type + Category Filters */}
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex rounded-full border border-white/10 bg-black/40 p-0.5 text-[11px]">
-              {(
-                [
-                  { id: "전체", label: "전체 유형" },
-                  { id: "general", label: "💬 일반 프로젝트" },
-                  { id: "app", label: "🚀 수익화 앱" },
-                ] as const
-              ).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setFilterType(item.id)}
-                  className={`rounded-full px-3 py-1 transition ${
-                    filterType === item.id
-                      ? "bg-white/15 font-medium text-white"
-                      : "text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
+          {/* Type + Category Filters + Multi-Select Bulk Delete Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-full border border-white/10 bg-black/40 p-0.5 text-[11px]">
+                {(
+                  [
+                    { id: "전체", label: "전체 유형" },
+                    { id: "app", label: "🚀 앱 개발" },
+                    { id: "youtube", label: "🎬 유튜브" },
+                    { id: "general", label: "💬 일반" },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setFilterType(item.id)}
+                    className={`rounded-full px-3 py-1 transition ${
+                      filterType === item.id
+                        ? "bg-white/15 font-medium text-white"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {(["전체", ...CATEGORIES] as const).map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setFilterCategory(cat)}
+                    className={`rounded-full border px-2.5 py-1 text-[11px] transition ${
+                      filterCategory === cat
+                        ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
+                        : "border-white/8 bg-white/[0.02] text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
             </div>
 
-            <div className="flex flex-wrap gap-1.5">
-              {(["전체", ...CATEGORIES] as const).map((cat) => (
+            {isAuthenticated && filteredTasks.length > 0 && (
+              <div className="flex items-center gap-2">
                 <button
-                  key={cat}
                   type="button"
-                  onClick={() => setFilterCategory(cat)}
-                  className={`rounded-full border px-2.5 py-1 text-[11px] transition ${
-                    filterCategory === cat
-                      ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
-                      : "border-white/8 bg-white/[0.02] text-zinc-400 hover:text-zinc-200"
-                  }`}
+                  onClick={() => {
+                    const visibleIds = filteredTasks.map((t) => t.id);
+                    const allSelected = visibleIds.every((id) =>
+                      selectedTaskIds.includes(id)
+                    );
+                    setSelectedTaskIds(allSelected ? [] : visibleIds);
+                  }}
+                  className="rounded-lg border border-white/12 bg-white/5 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 transition hover:bg-white/10 hover:text-white"
                 >
-                  {cat}
+                  {filteredTasks.every((t) => selectedTaskIds.includes(t.id))
+                    ? "전체 선택 해제"
+                    : "현재 목록 전체 선택"}
                 </button>
-              ))}
-            </div>
+
+                {selectedTaskIds.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isDeletingTasks}
+                    onClick={() => void handleDeleteTasks(selectedTaskIds)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-red-400/45 bg-red-500/20 px-3 py-1.5 text-[11px] font-bold text-red-100 transition hover:bg-red-500/30 disabled:opacity-50"
+                  >
+                    {isDeletingTasks ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-3.5 w-3.5" />
+                    )}
+                    <span>선택 삭제 ({selectedTaskIds.length})</span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {filteredTasks.length === 0 ? (
@@ -1151,11 +1235,22 @@ export function WorkspaceDashboard({
           ) : (
             <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
               {filteredTasks.map((task) => {
-                const cardBody = (
+                const isSelected = selectedTaskIds.includes(task.id);
+                const cardTopContent = (
                   <>
                     <div>
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5">
+                          {isAuthenticated && (
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => toggleSelectTask(task.id)}
+                              onClick={(e) => e.stopPropagation()}
+                              aria-label={`${task.title} 선택`}
+                              className="h-3.5 w-3.5 cursor-pointer rounded border-white/25 bg-black/60 accent-emerald-400"
+                            />
+                          )}
                           <span className="font-mono text-[11px] text-zinc-500">
                             {task.id}
                           </span>
@@ -1216,12 +1311,28 @@ export function WorkspaceDashboard({
                         </span>
                       </div>
 
-                      <h3 className="mt-3 line-clamp-2 break-keep text-base font-semibold text-white group-hover:text-emerald-200">
-                        {task.title}
-                      </h3>
-                      <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-zinc-400">
-                        {task.directive}
-                      </p>
+                      {isAuthenticated ? (
+                        <Link
+                          href={`/workspace/${task.id}`}
+                          className="block"
+                        >
+                          <h3 className="mt-3 line-clamp-2 break-keep text-base font-semibold text-white group-hover:text-emerald-200">
+                            {task.title}
+                          </h3>
+                          <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-zinc-400">
+                            {task.directive}
+                          </p>
+                        </Link>
+                      ) : (
+                        <>
+                          <h3 className="mt-3 line-clamp-2 break-keep text-base font-semibold text-white group-hover:text-emerald-200">
+                            {task.title}
+                          </h3>
+                          <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-zinc-400">
+                            {task.directive}
+                          </p>
+                        </>
+                      )}
                     </div>
 
                     <div className="mt-5 space-y-2.5 border-t border-white/8 pt-3 text-[11px] text-zinc-500">
@@ -1248,32 +1359,54 @@ export function WorkspaceDashboard({
                         )}
                       </div>
 
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2">
                         <span>{formatTime(task.updatedAt)}</span>
-                        <span className="inline-flex items-center gap-1 font-medium text-emerald-300 transition group-hover:translate-x-0.5">
-                          <span>상세 작업실 열기</span>
-                          <ArrowRight className="h-3.5 w-3.5" />
-                        </span>
+                        <div className="flex items-center gap-2">
+                          {isAuthenticated && (
+                            <button
+                              type="button"
+                              disabled={isDeletingTasks}
+                              onClick={() => void handleDeleteTasks([task.id])}
+                              className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.03] px-2 py-1 text-[11px] text-zinc-400 transition hover:border-red-400/40 hover:bg-red-500/15 hover:text-red-200 disabled:opacity-40"
+                              title="이 프로젝트 삭제"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              <span>삭제</span>
+                            </button>
+                          )}
+                          {isAuthenticated ? (
+                            <Link
+                              href={`/workspace/${task.id}`}
+                              className="inline-flex items-center gap-1 font-medium text-emerald-300 transition group-hover:translate-x-0.5"
+                            >
+                              <span>상세 작업실 열기</span>
+                              <ArrowRight className="h-3.5 w-3.5" />
+                            </Link>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 font-medium text-emerald-300 transition group-hover:translate-x-0.5">
+                              <span>상세 작업실 열기</span>
+                              <ArrowRight className="h-3.5 w-3.5" />
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </>
                 );
 
                 const cardClasses = `group flex flex-col justify-between rounded-2xl border p-5 text-left transition ${
-                  task.status === "회의 소집"
-                    ? "border-rose-400/40 bg-[#151016] hover:border-rose-400/70"
-                    : "border-white/8 bg-[#101217] hover:border-emerald-400/40 hover:bg-[#131720]"
+                  isSelected
+                    ? "border-red-400/55 bg-red-500/[0.06]"
+                    : task.status === "회의 소집"
+                      ? "border-rose-400/40 bg-[#151016] hover:border-rose-400/70"
+                      : "border-white/8 bg-[#101217] hover:border-emerald-400/40 hover:bg-[#131720]"
                 }`;
 
                 if (isAuthenticated) {
                   return (
-                    <Link
-                      key={task.id}
-                      href={`/workspace/${task.id}`}
-                      className={cardClasses}
-                    >
-                      {cardBody}
-                    </Link>
+                    <div key={task.id} className={cardClasses}>
+                      {cardTopContent}
+                    </div>
                   );
                 }
 
@@ -1284,7 +1417,7 @@ export function WorkspaceDashboard({
                     onClick={() => setPreviewOpenTaskId(task.id)}
                     className={cardClasses}
                   >
-                    {cardBody}
+                    {cardTopContent}
                   </button>
                 );
               })}
