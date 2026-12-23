@@ -29,6 +29,7 @@ import {
   Upload,
   Video,
   Volume2,
+  VolumeX,
   Wand2,
 } from "lucide-react";
 import type {
@@ -614,6 +615,7 @@ export function YoutubeStudioPanel({
         return;
       }
       setDraft(data.draft);
+      setDraftVoice(data.draft.voice);
     } catch {
       setErrorMsg("AI 초안 생성 중 네트워크 오류가 발생했습니다.");
     } finally {
@@ -691,6 +693,7 @@ export function YoutubeStudioPanel({
         return false;
       }
       setDraft(data.draft);
+      setDraftVoice(data.draft.voice);
       if (!silent) {
         setDraftSavedNotice(true);
         setTimeout(() => setDraftSavedNotice(false), 2000);
@@ -1397,6 +1400,54 @@ export function YoutubeStudioPanel({
             </button>
           </div>
 
+          {/* 1-Click Silent / No-Narration Concept Toggle before generating draft */}
+          <button
+            type="button"
+            onClick={() => {
+              const turningOffNarration = draftVoice !== "none";
+              const nextVoice: YoutubeVoiceId = turningOffNarration
+                ? "none"
+                : !isGuest && isOpenAiConnected
+                  ? "openai:coral"
+                  : "female";
+              setDraftVoice(nextVoice);
+              setDraft((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      voice: nextVoice,
+                      audioMix: {
+                        ...prev.audioMix,
+                        narrationVolume: turningOffNarration ? 0 : 100,
+                        originalAudioMode:
+                          turningOffNarration &&
+                          prev.audioMix.originalAudioMode === "duck"
+                            ? "full"
+                            : prev.audioMix.originalAudioMode,
+                      },
+                    }
+                  : prev
+              );
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 font-semibold transition ${
+              draftVoice === "none"
+                ? "border-amber-400/55 bg-amber-500/20 text-amber-100"
+                : "border-white/12 bg-black/40 text-zinc-300 hover:border-amber-400/35 hover:text-amber-200"
+            }`}
+          >
+            {draftVoice === "none" ? (
+              <>
+                <VolumeX className="h-3.5 w-3.5 text-amber-300" />
+                <span>무나레이션 모드 ON (자막·BGM 전용)</span>
+              </>
+            ) : (
+              <>
+                <Volume2 className="h-3.5 w-3.5 text-sky-300" />
+                <span>나레이션 켜짐 (클릭 시 끄기)</span>
+              </>
+            )}
+          </button>
+
           {!isGuest && (
             <label className="inline-flex items-center gap-1.5 rounded-xl border border-white/12 bg-black/40 px-2.5 py-1.5 text-zinc-400">
               <span>대본 AI</span>
@@ -1629,75 +1680,162 @@ export function YoutubeStudioPanel({
                 )}
               </div>
 
-              {/* AI Voiceover (Free edge-tts vs Natural Paid OpenAI TTS) */}
-              <div className="space-y-1.5 rounded-lg border border-white/8 bg-black/35 p-2.5">
+              {/* AI Voiceover Master Toggle + Voice Picker */}
+              <div className="space-y-2 rounded-lg border border-white/8 bg-black/35 p-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1 text-zinc-300">
-                    <Volume2 className="h-3.5 w-3.5 text-sky-300" />
-                    AI 성우 목소리
-                  </span>
-                  <select
-                    value={draft.voice}
-                    onChange={(e) => {
-                      const v = e.target.value as YoutubeVoiceId;
-                      setDraftVoice(v);
-                      setDraft({ ...draft, voice: v });
-                    }}
-                    className="max-w-[235px] rounded border border-white/10 bg-[#101217] px-2 py-0.5 text-[11px] text-white"
-                  >
-                    {!isGuest && isOpenAiConnected && (
-                      <optgroup label="💎 자연스러운 OpenAI 성우 (1분당 ~20원)">
-                        <option value="openai:coral">
-                          💎 Coral (따뜻한 여성 · 여행 추천)
-                        </option>
-                        <option value="openai:nova">
-                          💎 Nova (밝고 경쾌한 여성 쇼츠)
-                        </option>
-                        <option value="openai:shimmer">
-                          💎 Shimmer (부드러운 감성 여성)
-                        </option>
-                        <option value="openai:echo">
-                          💎 Echo (차분한 남성 브이로그)
-                        </option>
-                        <option value="openai:onyx">
-                          💎 Onyx (신뢰감 있는 저음 남성)
-                        </option>
-                        <option value="openai:alloy">
-                          💎 Alloy (담백한 중성 톤)
-                        </option>
-                      </optgroup>
+                    {draft.voice === "none" ||
+                    draft.audioMix.narrationVolume === 0 ? (
+                      <VolumeX className="h-3.5 w-3.5 text-amber-300" />
+                    ) : (
+                      <Volume2 className="h-3.5 w-3.5 text-sky-300" />
                     )}
-                    <optgroup label="🆓 무료 성우 / 현장음 전용 (0원)">
-                      <option value="female">🆓 서현 (무료 edge-tts 여성)</option>
-                      <option value="male">🆓 인준 (무료 edge-tts 남성)</option>
-                      <option value="none">
-                        🔇 AI 성우 끄기 (원본 현장음 · 직접 녹음 전용)
-                      </option>
-                    </optgroup>
-                  </select>
-                </div>
-                <p className="text-[10px] text-zinc-500">
-                  각 장면에서 <strong>[🎙️ 직접 녹음]</strong>을 하면 그 장면은 AI
-                  성우 대신 대표님 실제 목소리가 최우선 적용됩니다!
-                </p>
-                <div className="flex items-center gap-2 text-[11px] text-zinc-400">
-                  <span>음성 볼륨</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={100}
-                    value={draft.audioMix.narrationVolume}
-                    onChange={(e) =>
-                      updateAudioMix({
-                        narrationVolume: Number(e.target.value),
-                      })
-                    }
-                    className="flex-1 accent-sky-400"
-                  />
-                  <span className="w-8 text-right font-mono text-zinc-200">
-                    {draft.audioMix.narrationVolume}%
+                    나레이션 / 성우
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const isCurrentlyOff =
+                        draft.voice === "none" ||
+                        draft.audioMix.narrationVolume === 0;
+                      if (isCurrentlyOff) {
+                        const restoredVoice: YoutubeVoiceId =
+                          !isGuest && isOpenAiConnected
+                            ? "openai:coral"
+                            : "female";
+                        setDraftVoice(restoredVoice);
+                        setDraft({
+                          ...draft,
+                          voice: restoredVoice,
+                          audioMix: {
+                            ...draft.audioMix,
+                            narrationVolume: 100,
+                          },
+                        });
+                      } else {
+                        setDraftVoice("none");
+                        setDraft({
+                          ...draft,
+                          voice: "none",
+                          audioMix: {
+                            ...draft.audioMix,
+                            narrationVolume: 0,
+                            originalAudioMode:
+                              draft.audioMix.originalAudioMode === "duck"
+                                ? "full"
+                                : draft.audioMix.originalAudioMode,
+                          },
+                        });
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
+                      draft.voice === "none" ||
+                      draft.audioMix.narrationVolume === 0
+                        ? "border-amber-400/55 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30"
+                        : "border-rose-400/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
+                    }`}
+                  >
+                    {draft.voice === "none" ||
+                    draft.audioMix.narrationVolume === 0 ? (
+                      <>
+                        <Volume2 className="h-3 w-3" />
+                        <span>나레이션 다시 켜기</span>
+                      </>
+                    ) : (
+                      <>
+                        <VolumeX className="h-3 w-3" />
+                        <span>🔇 나레이션 완전 끄기</span>
+                      </>
+                    )}
+                  </button>
                 </div>
+
+                {draft.voice === "none" ||
+                draft.audioMix.narrationVolume === 0 ? (
+                  <p className="rounded-md border border-amber-400/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                    🔇 <strong>무나레이션(조용한 컨셉) 모드 활성</strong> — AI
+                    성우 음성 없이 <strong>화면 자막 · BGM · 원본 현장음</strong>만으로
+                    깔끔하게 렌더링됩니다.
+                  </p>
+                ) : (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-zinc-400">성우 선택</span>
+                      <select
+                        value={draft.voice}
+                        onChange={(e) => {
+                          const v = e.target.value as YoutubeVoiceId;
+                          setDraftVoice(v);
+                          setDraft({
+                            ...draft,
+                            voice: v,
+                            audioMix:
+                              v === "none"
+                                ? { ...draft.audioMix, narrationVolume: 0 }
+                                : draft.audioMix,
+                          });
+                        }}
+                        className="max-w-[235px] rounded border border-white/10 bg-[#101217] px-2 py-0.5 text-[11px] text-white"
+                      >
+                        {!isGuest && isOpenAiConnected && (
+                          <optgroup label="💎 자연스러운 OpenAI 성우 (1분당 ~20원)">
+                            <option value="openai:coral">
+                              💎 Coral (따뜻한 여성 · 여행 추천)
+                            </option>
+                            <option value="openai:nova">
+                              💎 Nova (밝고 경쾌한 여성 쇼츠)
+                            </option>
+                            <option value="openai:shimmer">
+                              💎 Shimmer (부드러운 감성 여성)
+                            </option>
+                            <option value="openai:echo">
+                              💎 Echo (차분한 남성 브이로그)
+                            </option>
+                            <option value="openai:onyx">
+                              💎 Onyx (신뢰감 있는 저음 남성)
+                            </option>
+                            <option value="openai:alloy">
+                              💎 Alloy (담백한 중성 톤)
+                            </option>
+                          </optgroup>
+                        )}
+                        <optgroup label="🆓 무료 성우 / 무나레이션 (0원)">
+                          <option value="female">
+                            🆓 서현 (무료 edge-tts 여성)
+                          </option>
+                          <option value="male">
+                            🆓 인준 (무료 edge-tts 남성)
+                          </option>
+                          <option value="none">
+                            🔇 나레이션 끄기 (자막 · BGM · 현장음 전용)
+                          </option>
+                        </optgroup>
+                      </select>
+                    </div>
+                    <p className="text-[10px] text-zinc-500">
+                      각 장면에서 <strong>[🎙️ 직접 녹음]</strong>을 하면 그 장면은
+                      AI 성우 대신 대표님 실제 목소리가 최우선 적용됩니다!
+                    </p>
+                    <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+                      <span>음성 볼륨</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={draft.audioMix.narrationVolume}
+                        onChange={(e) =>
+                          updateAudioMix({
+                            narrationVolume: Number(e.target.value),
+                          })
+                        }
+                        className="flex-1 accent-sky-400"
+                      />
+                      <span className="w-8 text-right font-mono text-zinc-200">
+                        {draft.audioMix.narrationVolume}%
+                      </span>
+                    </div>
+                  </>
+                )}
               </div>
 
               {/* Unified BGM Picker (Shared Library + Project BGM) */}
@@ -2007,13 +2145,46 @@ export function YoutubeStudioPanel({
 
           {/* 3C. Scene-by-Scene Editor with Direct Mic Recording */}
           <div className="space-y-3">
-            <p className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
-              <Scissors className="h-3.5 w-3.5 text-emerald-300" />
-              <span>
-                장면별 자막 · 나레이션 · 직접 녹음 · 구간(트림) 편집 (
-                {draft.scenes.length}개 장면)
-              </span>
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
+                <Scissors className="h-3.5 w-3.5 text-emerald-300" />
+                <span>
+                  장면별 자막 · 나레이션 · 직접 녹음 · 구간(트림) 편집 (
+                  {draft.scenes.length}개 장면)
+                </span>
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setDraftVoice("none");
+                  setDraft((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          voice: "none",
+                          audioMix: {
+                            ...prev.audioMix,
+                            narrationVolume: 0,
+                            originalAudioMode:
+                              prev.audioMix.originalAudioMode === "duck"
+                                ? "full"
+                                : prev.audioMix.originalAudioMode,
+                          },
+                          scenes: prev.scenes.map((s) => ({
+                            ...s,
+                            narration: "",
+                            voiceRecordingFile: null,
+                          })),
+                        }
+                      : prev
+                  );
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-400/35 bg-amber-500/12 px-2.5 py-1 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/20"
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>전체 나레이션 제거 (무음성 전환)</span>
+              </button>
+            </div>
 
             <div className="space-y-2.5">
               {draft.scenes.map((scene, idx) => {
@@ -2213,17 +2384,32 @@ export function YoutubeStudioPanel({
                           <div>
                             <span className="text-[10px] text-zinc-500">
                               AI 나레이션 대본
+                              {(draft.voice === "none" ||
+                                draft.audioMix.narrationVolume === 0) && (
+                                <span className="ml-1.5 text-amber-300">
+                                  (🔇 꺼짐 · 영상 미포함)
+                                </span>
+                              )}
                             </span>
                             <input
                               type="text"
                               value={scene.narration}
+                              disabled={
+                                draft.voice === "none" ||
+                                draft.audioMix.narrationVolume === 0
+                              }
                               onChange={(e) =>
                                 updateScene(scene.id, {
                                   narration: e.target.value,
                                 })
                               }
-                              placeholder="AI 성우가 읽을 대본 (직접 녹음 시 녹음 우선)"
-                              className="mt-0.5 w-full rounded-lg border border-white/10 bg-[#0b0d12] px-2.5 py-1.5 text-xs text-zinc-200 focus:border-emerald-400/60 focus:outline-none"
+                              placeholder={
+                                draft.voice === "none" ||
+                                draft.audioMix.narrationVolume === 0
+                                  ? "🔇 무나레이션 모드 (렌더링 시 음성 제외)"
+                                  : "AI 성우가 읽을 대본 (비워두면 이 장면은 음성 없음)"
+                              }
+                              className="mt-0.5 w-full rounded-lg border border-white/10 bg-[#0b0d12] px-2.5 py-1.5 text-xs text-zinc-200 focus:border-emerald-400/60 focus:outline-none disabled:cursor-not-allowed disabled:opacity-45"
                             />
                           </div>
                         </div>

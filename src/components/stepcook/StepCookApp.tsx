@@ -21,6 +21,7 @@ import {
   Cloud,
   Download,
   ExternalLink,
+  FileText,
   Flame,
   Globe,
   Link2,
@@ -30,11 +31,13 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Save,
   Search,
   Share2,
   Smartphone,
   Sparkles,
   Star,
+  StickyNote,
   Sun,
   Timer,
   Trash2,
@@ -128,11 +131,12 @@ export function StepCookApp({
   );
 
   // Import / Search sub-mode
-  const [importMode, setImportMode] = useState<"search" | "url" | "image">(
-    "search"
-  );
+  const [importMode, setImportMode] = useState<
+    "search" | "url" | "text" | "image"
+  >("search");
   const [searchQuery, setSearchQuery] = useState("");
   const [importUrl, setImportUrl] = useState("");
+  const [importRawText, setImportRawText] = useState("");
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -157,6 +161,8 @@ export function StepCookApp({
   >({});
   const [wakeLockActive, setWakeLockActive] = useState<boolean>(false);
   const [speaking, setSpeaking] = useState<boolean>(false);
+  const [stepMemoDraft, setStepMemoDraft] = useState<string>("");
+  const [savingStepMemo, setSavingStepMemo] = useState<boolean>(false);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
 
   // Persistent Top Sticky Timer Bar
@@ -340,7 +346,93 @@ export function StepCookApp({
     setTargetServings(recipe.servings || 2);
     setCurrentStepIdx(0);
     setCheckedIngredients({});
+    setStepMemoDraft(recipe.steps[0]?.userMemo ?? "");
     window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  // Sync per-step memo textarea whenever user switches active step
+  useEffect(() => {
+    if (!cookingRecipe) return;
+    setStepMemoDraft(cookingRecipe.steps[currentStepIdx]?.userMemo ?? "");
+  }, [cookingRecipe, currentStepIdx]);
+
+  const handleSaveStepMemo = async () => {
+    if (!cookingRecipe) return;
+    setSavingStepMemo(true);
+    const trimmedMemo = stepMemoDraft.trim().slice(0, 500);
+    const nextSteps = cookingRecipe.steps.map((s, idx) =>
+      idx === currentStepIdx
+        ? {
+            ...s,
+            ...(trimmedMemo ? { userMemo: trimmedMemo } : { userMemo: undefined }),
+          }
+        : s
+    );
+
+    const isOwned = recipes.some((r) => r.id === cookingRecipe.id);
+    try {
+      if (isOwned) {
+        const res = await fetch(`/api/stepcook/recipes/${cookingRecipe.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ steps: nextSteps }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          recipe?: StepCookRecipe;
+          error?: string;
+        };
+        if (!res.ok || !data.recipe) {
+          throw new Error(data.error || "메모 저장에 실패했습니다.");
+        }
+        setCookingRecipe(data.recipe);
+        setRecipes((prev) =>
+          prev.map((r) => (r.id === data.recipe!.id ? data.recipe! : r))
+        );
+        showToast(
+          trimmedMemo
+            ? `${currentStepIdx + 1}단계 나만의 메모가 저장되었습니다!`
+            : `${currentStepIdx + 1}단계 메모가 비워졌습니다.`
+        );
+      } else {
+        // Shared recipe not yet in user's library -> save a personal copy with the memo!
+        const res = await fetch("/api/stepcook/recipes", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: cookingRecipe.title,
+            subtitle: cookingRecipe.subtitle,
+            category: cookingRecipe.category,
+            servings: cookingRecipe.servings,
+            cookTimeMinutes: cookingRecipe.cookTimeMinutes,
+            difficulty: cookingRecipe.difficulty,
+            sourceType: "shared",
+            sourceUrl: cookingRecipe.sourceUrl,
+            sourceName: cookingRecipe.sourceName || "공유받은 레시피",
+            thumbnailUrl: cookingRecipe.thumbnailUrl,
+            ingredients: cookingRecipe.ingredients,
+            steps: nextSteps,
+            tips: cookingRecipe.tips,
+          } satisfies StepCookRecipeInput),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          recipe?: StepCookRecipe;
+          account?: StepCookAccountState;
+          error?: string;
+        };
+        if (!res.ok || !data.recipe) {
+          throw new Error(data.error || "보관함 저장에 실패했습니다.");
+        }
+        setCookingRecipe(data.recipe);
+        setRecipes((prev) => [data.recipe!, ...prev]);
+        if (data.account) setAccount(data.account);
+        setSharedRecipe(null);
+        showToast("내 보관함에 레시피와 단계 메모를 함께 저장했습니다!");
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "메모 저장 중 오류가 발생했습니다.");
+    } finally {
+      setSavingStepMemo(false);
+    }
   };
 
   const speakCurrentStep = () => {
@@ -380,11 +472,12 @@ export function StepCookApp({
     setShowInstallModal(true);
   };
 
-  // AI Search / URL / Photo Recipe Import
+  // AI Search / URL / Raw Text / Photo Recipe Import
   const runAiImport = async (payload: {
-    mode: "search" | "url" | "image";
+    mode: "search" | "url" | "text" | "image";
     query?: string;
     url?: string;
+    rawText?: string;
     imageBase64?: string;
     mimeType?: string;
   }) => {
@@ -408,6 +501,7 @@ export function StepCookApp({
       if (data.account) setAccount(data.account);
       setSearchQuery("");
       setImportUrl("");
+      setImportRawText("");
       showToast(`"${data.recipe.title}" 레시피가 자동 저장되었습니다!`);
       openCookMode(data.recipe);
     } catch (err) {
@@ -1106,6 +1200,44 @@ export function StepCookApp({
                   </div>
                 )}
 
+                {/* Per-Step Personal Memo Box (Persisted to SQLite DB) */}
+                <div className="mt-4 rounded-2xl border border-emerald-400/25 bg-black/35 p-3.5">
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-200">
+                      <StickyNote className="h-3.5 w-3.5 text-emerald-300" />
+                      <span>{step.order}단계 나만의 추가 메모</span>
+                    </span>
+                    <button
+                      type="button"
+                      disabled={
+                        savingStepMemo ||
+                        stepMemoDraft.trim() === (step.userMemo ?? "").trim()
+                      }
+                      onClick={() => void handleSaveStepMemo()}
+                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-400 px-3 py-1 text-[11px] font-extrabold text-zinc-950 transition hover:bg-emerald-300 disabled:opacity-40"
+                    >
+                      {savingStepMemo ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Save className="h-3 w-3" />
+                      )}
+                      <span>
+                        {stepMemoDraft.trim() === (step.userMemo ?? "").trim() &&
+                        step.userMemo
+                          ? "저장됨 ✓"
+                          : "메모 저장"}
+                      </span>
+                    </button>
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={stepMemoDraft}
+                    onChange={(e) => setStepMemoDraft(e.target.value)}
+                    placeholder="예: 불을 약불로 줄여야 안 탐 / 간장은 반 스푼 덜 넣기 / 우리집 인덕션 6단 기준..."
+                    className="w-full resize-none rounded-xl border border-white/10 bg-[#0b0d12] px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-400/60 focus:outline-none"
+                  />
+                </div>
+
                 {typeof step.timerSeconds === "number" && step.timerSeconds > 0 && (
                   <div className="mt-5">
                     <button
@@ -1187,10 +1319,23 @@ export function StepCookApp({
                     {s.order}
                   </span>
                   <div className="min-w-0 flex-1">
-                    <span className="font-semibold text-white">{s.title}</span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-white">{s.title}</span>
+                      {s.userMemo && (
+                        <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
+                          <StickyNote className="h-2.5 w-2.5" />
+                          <span>내 메모</span>
+                        </span>
+                      )}
+                    </div>
                     <p className="mt-0.5 line-clamp-2 text-[11px] text-zinc-400">
                       {s.instruction}
                     </p>
+                    {s.userMemo && (
+                      <p className="mt-1 line-clamp-1 text-[11px] text-emerald-300/90">
+                        📝 {s.userMemo}
+                      </p>
+                    )}
                   </div>
                   {s.timerSeconds ? (
                     <span className="shrink-0 font-mono text-[10px] text-amber-300">
@@ -1277,7 +1422,22 @@ export function StepCookApp({
                   }`}
                 >
                   <Link2 className="h-3.5 w-3.5" />
-                  <span>유튜브 · 블로그 URL 가져오기</span>
+                  <span>유튜브 · 블로그 URL</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImportMode("text");
+                    setImportError(null);
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold transition ${
+                    importMode === "text"
+                      ? "border-amber-400 bg-amber-500/20 text-amber-200"
+                      : "border-white/12 bg-white/5 text-zinc-300 hover:bg-white/10"
+                  }`}
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  <span>본문 텍스트 붙여넣기</span>
                 </button>
                 <button
                   type="button"
@@ -1292,7 +1452,7 @@ export function StepCookApp({
                   }`}
                 >
                   <Camera className="h-3.5 w-3.5" />
-                  <span>캡처 · 요리책 사진 스캔</span>
+                  <span>캡처 · 요리책 사진</span>
                 </button>
               </div>
 
@@ -1398,6 +1558,57 @@ export function StepCookApp({
                         <>
                           <Link2 className="h-4 w-4" />
                           <span>링크 자동 추출</span>
+                        </>
+                      )}
+                    </button>
+                  </form>
+                </div>
+              )}
+
+              {importMode === "text" && (
+                <div className="mt-5">
+                  <h2 className="text-lg font-bold text-white">
+                    블로그 · 카페 · 인스타 본문 텍스트 붙여넣기
+                  </h2>
+                  <p className="mt-1 text-xs text-zinc-400">
+                    로그인이나 보안으로 막힌 블로그·카페·인스타그램 글도 본문을 그대로 복사해 붙여넣으면 실제 내용만 정확히 정리해 저장합니다.
+                  </p>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (importRawText.trim()) {
+                        void runAiImport({
+                          mode: "text",
+                          rawText: importRawText,
+                        });
+                      }
+                    }}
+                    className="mt-4 space-y-3"
+                  >
+                    <textarea
+                      rows={6}
+                      value={importRawText}
+                      onChange={(e) => setImportRawText(e.target.value)}
+                      placeholder="블로그·유튜브 설명란·인스타 본문에서 복사한 레시피 내용을 그대로 붙여넣어 주세요..."
+                      className="w-full rounded-2xl border border-white/15 bg-black/45 p-4 text-sm text-white placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={
+                        importing || !geminiReady || !importRawText.trim()
+                      }
+                      className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-amber-400 px-6 py-3.5 text-sm font-extrabold text-zinc-950 transition hover:bg-amber-300 disabled:opacity-50"
+                    >
+                      {importing ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          <span>원문 분석 및 저장 중...</span>
+                        </>
+                      ) : (
+                        <>
+                          <FileText className="h-4 w-4" />
+                          <span>원문 텍스트로 레시피 추출 · 저장</span>
                         </>
                       )}
                     </button>

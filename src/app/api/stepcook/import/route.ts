@@ -4,6 +4,7 @@ import { isGeminiConfigured } from "@/lib/ai-orchestrator";
 import {
   checkStepCookImportRateLimit,
   extractRecipeFromPhoto,
+  extractRecipeFromRawText,
   extractRecipeFromUrl,
   generateRecipeFromSearchQuery,
 } from "@/lib/stepcook-ai";
@@ -68,6 +69,7 @@ export async function POST(request: Request) {
     mode?: string;
     query?: string;
     url?: string;
+    rawText?: string;
     imageBase64?: string;
     mimeType?: string;
     autoSave?: boolean;
@@ -83,6 +85,14 @@ export async function POST(request: Request) {
         );
       }
       extracted = await extractRecipeFromUrl(payload.url);
+    } else if (payload.mode === "text") {
+      if (!payload.rawText?.trim()) {
+        return NextResponse.json(
+          { error: "추출할 레시피 본문 텍스트를 붙여넣어 주세요." },
+          { status: 400 }
+        );
+      }
+      extracted = await extractRecipeFromRawText(payload.rawText);
     } else if (payload.mode === "image") {
       const cleanB64 = (payload.imageBase64 || "")
         .replace(/^data:image\/[a-z+]+;base64,/i, "")

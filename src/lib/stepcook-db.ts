@@ -333,6 +333,9 @@ export function createRecipeForOwner(
         ? { timerSeconds: Math.min(14400, Math.round(s.timerSeconds)) }
         : {}),
       ...(s.tip?.trim() ? { tip: s.tip.trim().slice(0, 200) } : {}),
+      ...(s.userMemo?.trim()
+        ? { userMemo: s.userMemo.trim().slice(0, 500) }
+        : {}),
     }));
 
   const tips = (input.tips || [])
@@ -432,6 +435,9 @@ export function updateRecipeForOwner(
             ? { timerSeconds: Math.min(14400, Math.round(s.timerSeconds)) }
             : {}),
           ...(s.tip?.trim() ? { tip: s.tip.trim().slice(0, 200) } : {}),
+          ...(s.userMemo?.trim()
+            ? { userMemo: s.userMemo.trim().slice(0, 500) }
+            : {}),
         }))
     : existing.steps;
   const nextTips = Array.isArray(patch.tips)

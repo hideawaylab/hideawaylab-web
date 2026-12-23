@@ -38,6 +38,8 @@ export interface StepCookStep {
   /** Optional timer duration in seconds (e.g., 180 = 3 min) */
   timerSeconds?: number;
   tip?: string;
+  /** User's personal note for this step (persisted in SQLite DB) */
+  userMemo?: string;
 }
 
 export interface StepCookRecipe {

@@ -1399,6 +1399,24 @@ async function callYoutubeAiJson(params: {
  * Does NOT run heavy ffmpeg rendering yet so the CEO can inspect & customize
  * titles, subtitles, narration, clip trims, BGM, and subtitle styling first!
  */
+/**
+ * Detects whether the user requested a narration-free / quiet / BGM+subtitle-only video
+ * in Korean or English (e.g. "나레이션 없는 조용한 컨셉", "나래이션 빼줘", "성우 없이 자막만").
+ */
+export function isSilentNarrationRequested(text: string | undefined | null): boolean {
+  if (!text) return false;
+  const normalized = text.trim();
+  if (!normalized) return false;
+  return (
+    /(나레이션|나래이션|내레이션|성우|음성|목소리|더빙).{0,12}(없|제거|빼|끄|말|안\s*넣|금지|off|mute)/i.test(
+      normalized
+    ) ||
+    /(무나레이션|무나래이션|무음성|무성우|자막만|bgm만|배경음악만|조용한\s*(컨셉|쇼츠|영상|분위기|브이로그)|no\s*narration|no\s*voiceover|without\s*narration|silent\s*(concept|vlog|shorts))/i.test(
+      normalized
+    )
+  );
+}
+
 export async function generateYoutubeDraftWithAi(params: {
   taskId: string;
   aspectRatio: YoutubeAspectRatio;
@@ -1421,6 +1439,11 @@ export async function generateYoutubeDraftWithAi(params: {
 
   const existingDraft = getYoutubeDraft(params.taskId);
   const bgmClips = listYoutubeClips(params.taskId, "audio");
+  const silentMode =
+    params.voice === "none" ||
+    isSilentNarrationRequested(params.prompt) ||
+    isSilentNarrationRequested(task.directive);
+  const effectiveVoice: YoutubeVoiceChoice = silentMode ? "none" : params.voice;
 
   // Load up to 6 clip thumbnails (works for BOTH photos AND extracted video frames!)
   const images: ExternalProviderImage[] = [];
@@ -1476,7 +1499,9 @@ export async function generateYoutubeDraftWithAi(params: {
     "1. 모든 클립(0번부터 마지막까지)을 빠짐없이 순서대로 `scenes` 배열에 포함하세요.",
     "2. 첫 번째 씬(mediaIndex: 0)은 3초 안에 스크롤을 멈추게 하는 강력한 훅(예: '여기 아직도 모른다고요?', '진짜 현지인만 아는 숨은 뷰', '주말에 당장 떠나고 싶은 곳')으로 시작하세요.",
     "3. `subtitle`은 리듬감 있게 읽히도록 짧고 임팩트 있는 구어체(12~24자, 필요 시 마침표·쉼표로 2박자 호흡)로 작성하세요.",
-    "4. `narration`은 친구에게 추천하듯 자연스럽고 생동감 있는 한국어 구어체 1~2문장(너무 길지 않게!)으로 작성하세요.",
+    silentMode
+      ? "4. [중요 — 무나레이션/조용한 컨셉 모드] 대표님이 나레이션 없는 조용한 쇼츠·영상을 요청했습니다. 모든 씬의 `narration`은 반드시 빈 문자열(\"\")로 비워 두고, 목소리 없이도 영상 분위기가 살아나는 감성적인 화면 자막(`subtitle`)에만 집중하세요."
+      : "4. `narration`은 친구에게 추천하듯 자연스럽고 생동감 있는 한국어 구어체 1~2문장(너무 길지 않게!)으로 작성하세요.",
     "5. 동영상 클립은 원본 길이(또는 대표자 지정 구간)를 참고해 템포감 있는 `durationSec`(쇼츠는 2.5~6초, 롱폼은 4~15초, 사진은 3~4.5초)을 제안하세요.",
   ].join("\n");
 
@@ -1559,8 +1584,9 @@ export async function generateYoutubeDraftWithAi(params: {
         typeof match?.subtitle === "string" && match.subtitle.trim()
           ? match.subtitle.trim()
           : `${task.title} #${idx + 1}`,
-      narration:
-        typeof match?.narration === "string" && match.narration.trim()
+      narration: silentMode
+        ? ""
+        : typeof match?.narration === "string"
           ? match.narration.trim()
           : `${task.title}의 ${idx + 1}번째 장면입니다.`,
       motion,
@@ -1583,7 +1609,7 @@ export async function generateYoutubeDraftWithAi(params: {
     thumbnailCopy: parsed?.thumbnailCopy?.trim() || task.title.slice(0, 24),
   };
 
-  const audioMix: YoutubeAudioMixConfig = existingDraft?.audioMix
+  const baseAudioMix: YoutubeAudioMixConfig = existingDraft?.audioMix
     ? {
         ...existingDraft.audioMix,
         bgmClipId:
@@ -1594,13 +1620,24 @@ export async function generateYoutubeDraftWithAi(params: {
         bgmClipId: bgmClips[0]?.id ?? null,
       };
 
+  const audioMix: YoutubeAudioMixConfig = silentMode
+    ? {
+        ...baseAudioMix,
+        narrationVolume: 0,
+        originalAudioMode:
+          baseAudioMix.originalAudioMode === "duck"
+            ? "full"
+            : baseAudioMix.originalAudioMode,
+      }
+    : baseAudioMix;
+
   const subtitleStyle: YoutubeSubtitleStyleConfig =
     existingDraft?.subtitleStyle ?? { ...DEFAULT_YOUTUBE_SUBTITLE_STYLE };
 
   return upsertYoutubeDraft({
     taskId: params.taskId,
     aspectRatio: params.aspectRatio,
-    voice: params.voice,
+    voice: effectiveVoice,
     audioMix,
     subtitleStyle,
     seo,
@@ -1648,9 +1685,14 @@ export async function rewriteYoutubeSceneWithAi(params: {
   const parsed = parseJsonLoose<{ subtitle?: string; narration?: string }>(
     outputText
   );
+  const clearNarration = isSilentNarrationRequested(params.instruction);
   return {
     subtitle: parsed?.subtitle?.trim() || params.currentSubtitle,
-    narration: parsed?.narration?.trim() || params.currentNarration,
+    narration: clearNarration
+      ? ""
+      : typeof parsed?.narration === "string"
+        ? parsed.narration.trim()
+        : params.currentNarration,
     modelUsed,
   };
 }
@@ -1757,14 +1799,18 @@ async function executeYoutubeRenderJob(
   const segmentFiles: string[] = [];
 
   try {
-    // 1. Voiceover Synthesis (Priority: CEO Direct Mic Recording -> OpenAI Natural TTS -> Free edge-tts) (5% -> 28%)
+    // 1. Voiceover Synthesis (Ironclad skip when voice === "none" or narrationVolume <= 0)
+    const narrationMuted = audioMix.narrationVolume <= 0;
+    const aiVoiceDisabled = draft.voice === "none" || narrationMuted;
     const isOpenAiVoice =
+      !aiVoiceDisabled &&
       task.ownerType === "ceo" &&
       draft.voice.startsWith("openai:") &&
       isProviderConfigured("openai");
     const openAiVoiceName = isOpenAiVoice ? draft.voice.slice(7) : null;
-    const edgeTtsVoice =
-      draft.voice === "male"
+    const edgeTtsVoice = aiVoiceDisabled
+      ? null
+      : draft.voice === "male"
         ? "ko-KR-InJoonNeural"
         : draft.voice === "female"
           ? "ko-KR-SunHiNeural"
