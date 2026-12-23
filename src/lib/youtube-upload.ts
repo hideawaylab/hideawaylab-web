@@ -209,6 +209,11 @@ async function getValidYoutubeAccessToken(): Promise<{
 
   if (!refreshRes.ok) {
     const errText = await refreshRes.text().catch(() => "");
+    if (/invalid_grant|expired|revoked/i.test(errText)) {
+      throw new Error(
+        "OAUTH_TOKEN_EXPIRED: 구글 OAuth 인증 토큰이 만료되었습니다(테스트 앱은 7일마다 만료). 아래 [채널 다시 연결하기] 버튼을 눌러 1회 재승인해 주세요."
+      );
+    }
     throw new Error(
       `유튜브 액세스 토큰 갱신 실패 (HTTP ${refreshRes.status}): ${errText.slice(0, 160)}`
     );

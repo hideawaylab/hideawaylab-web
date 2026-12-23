@@ -160,6 +160,8 @@ export function YoutubeStudioPanel({
   );
   const [isPublishingYt, setIsPublishingYt] = useState(false);
   const [ytPublishNotice, setYtPublishNotice] = useState<string | null>(null);
+  const [ytPublishError, setYtPublishError] = useState<string | null>(null);
+  const [ytNeedsReconnect, setYtNeedsReconnect] = useState(false);
 
   // Upload progress state
   const [uploadingStatus, setUploadingStatus] = useState<{
@@ -925,6 +927,8 @@ export function YoutubeStudioPanel({
     if (isGuest) return;
     setErrorMsg(null);
     setYtPublishNotice(null);
+    setYtPublishError(null);
+    setYtNeedsReconnect(false);
     setIsPublishingYt(true);
     try {
       const res = await fetch(
@@ -943,10 +947,14 @@ export function YoutubeStudioPanel({
           privacyStatus: string;
           channelTitle: string;
         };
+        needsReconnect?: boolean;
         error?: string;
       };
       if (!res.ok || !data.video) {
-        setErrorMsg(data.error ?? "유튜브 채널 업로드에 실패했습니다.");
+        const errText = data.error ?? "유튜브 채널 업로드에 실패했습니다.";
+        setYtPublishError(errText);
+        setYtNeedsReconnect(Boolean(data.needsReconnect || res.status === 401));
+        setErrorMsg(errText);
         return;
       }
       setVideos((prev) =>
@@ -956,7 +964,9 @@ export function YoutubeStudioPanel({
         `✅ "${data.upload?.channelTitle ?? "하이드어웨이 로그"}" 채널에 업로드 완료! (${data.upload?.privacyStatus ?? ytPrivacy})`
       );
     } catch {
-      setErrorMsg("유튜브 업로드 중 네트워크 오류가 발생했습니다.");
+      const errText = "유튜브 업로드 중 네트워크 오류가 발생했습니다.";
+      setYtPublishError(errText);
+      setErrorMsg(errText);
     } finally {
       setIsPublishingYt(false);
     }
@@ -2610,6 +2620,24 @@ export function YoutubeStudioPanel({
                     <p className="rounded-lg border border-emerald-400/30 bg-emerald-500/15 px-3 py-2 text-emerald-100">
                       {ytPublishNotice}
                     </p>
+                  )}
+
+                  {ytPublishError && (
+                    <div className="space-y-2 rounded-lg border border-amber-400/40 bg-amber-500/15 px-3 py-2.5 text-amber-100">
+                      <p className="flex items-start gap-1.5">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
+                        <span>{ytPublishError}</span>
+                      </p>
+                      {ytNeedsReconnect && (
+                        <a
+                          href={`/api/workspace/youtube/oauth/start?returnTo=${encodeURIComponent(`/workspace/${taskId}`)}`}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-[11px] font-extrabold text-zinc-950 hover:bg-amber-300"
+                        >
+                          <Link2 className="h-3.5 w-3.5" />
+                          <span>🔄 @hideawaylog 채널 다시 연결하기</span>
+                        </a>
+                      )}
+                    </div>
                   )}
 
                   {activeVideo.youtubeVideoId && (

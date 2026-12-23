@@ -114,6 +114,13 @@ export async function POST(request: Request, context: RouteContext) {
       err instanceof Error
         ? err.message
         : "유튜브 채널 업로드 중 오류가 발생했습니다.";
-    return NextResponse.json({ error: msg }, { status: 500 });
+    const needsReconnect = msg.includes("OAUTH_TOKEN_EXPIRED");
+    return NextResponse.json(
+      {
+        error: msg.replace(/^OAUTH_TOKEN_EXPIRED:\s*/, ""),
+        needsReconnect,
+      },
+      { status: needsReconnect ? 401 : 500 }
+    );
   }
 }
